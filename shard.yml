@@ -1,0 +1,17 @@
+name: querious-search
+version: 0.1.0
+
+authors:
+  - Stephen Belanger
+
+description: |
+  Full-Text Search, Inverted Index, BM25 ranking, and vectorized SQL FTS UDFs
+  for Querious.
+
+crystal: '>= 1.22.0'
+license: MIT
+
+dependencies:
+  querious-engine:
+    github: querious-cr/engine
+    branch: main

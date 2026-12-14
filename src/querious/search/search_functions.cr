@@ -1,0 +1,227 @@
+require "querious-engine"
+require "./analyzer"
+
+module Querious
+  module Search
+    # Registers vectorized full-text search SQL UDFs (`fts_match`,
+    # `fts_match_any`, `bm25_score`) onto `session`.
+    def self.register_all(
+      session : Session,
+      analyzer : Analyzer = Analyzer.new,
+      k1 : Float64 = 1.2,
+      b : Float64 = 0.75,
+    ) : Nil
+      register_fts_match(session, analyzer, "fts_match", match_all: true)
+      register_fts_match(session, analyzer, "fts_match_any", match_all: false)
+      register_bm25_score(session, analyzer, k1, b)
+    end
+
+    private def self.read_string(arr : Columnar::ColumnArray, row : Int32) : String?
+      if arr.is_a?(Columnar::ConstantArray)
+        return read_string(arr.value, 0)
+      end
+      return nil if arr.null?(row)
+      case arr
+      when Columnar::Utf8ViewArray
+        String.new(arr.raw_bytes(row))
+      else
+        raise TypeError.new("Expected Utf8ViewArray, got #{arr.data_type}")
+      end
+    end
+
+    private def self.register_fts_match(
+      session : Session,
+      analyzer : Analyzer,
+      udf_name : String,
+      match_all : Bool,
+    ) : Nil
+      session.register_udf(udf_name, Columnar::DataType.boolean) do |args, pool|
+        unless args.size == 2
+          raise ArgumentError.new("#{udf_name} expects 2 arguments (text, query)")
+        end
+
+        text_col = args[0]
+        query_col = args[1]
+        len = text_col.length
+
+        words = Columnar::ValidityBitmap.words_for_bits(len)
+        val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+        val_ptr = val_buf.data_ptr
+        vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+
+        const_query = query_col.is_a?(Columnar::ConstantArray)
+        const_query_str = const_query ? read_string(query_col, 0) : nil
+        const_query_terms = const_query_str ? analyzer.tokenize(const_query_str).uniq : nil
+
+        last_query : String? = nil
+        cached_terms : Array(String)? = nil
+
+        begin
+          len.times do |i|
+            text = read_string(text_col, i)
+            if text.nil?
+              vb.append(false)
+              next
+            end
+
+            q_terms = if const_query
+                        const_query_terms
+                      else
+                        q_str = read_string(query_col, i)
+                        if q_str.nil?
+                          nil
+                        elsif q_str == last_query
+                          cached_terms
+                        else
+                          last_query = q_str
+                          cached_terms = analyzer.tokenize(q_str).uniq
+                        end
+                      end
+
+            if q_terms.nil?
+              vb.append(false)
+              next
+            end
+
+            matched = if q_terms.empty?
+                        false
+                      else
+                        doc_terms = analyzer.tokenize(text)
+                        if doc_terms.empty?
+                          false
+                        elsif q_terms.size == 1
+                          doc_terms.includes?(q_terms[0])
+                        else
+                          doc_set = doc_terms.to_set
+                          if match_all
+                            q_terms.all? { |t| doc_set.includes?(t) }
+                          else
+                            q_terms.any? { |t| doc_set.includes?(t) }
+                          end
+                        end
+                      end
+
+            if matched
+              val_ptr[i >> 3] |= (1_u8 << (i & 7))
+            end
+            vb.append(true)
+          end
+
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
+        rescue ex
+          val_buf.release
+          vb.release
+          raise ex
+        end
+      end
+    end
+
+    private def self.register_bm25_score(
+      session : Session,
+      analyzer : Analyzer,
+      k1 : Float64,
+      b : Float64,
+    ) : Nil
+      session.register_udf("bm25_score", Columnar::DataType.float64) do |args, pool|
+        unless args.size == 2
+          raise ArgumentError.new("bm25_score expects 2 arguments (text, query)")
+        end
+
+        text_col = args[0]
+        query_col = args[1]
+        len = text_col.length
+
+        # Pass 1: Tokenize batch documents to collect per-row TF, doc lengths,
+        # and batch-corpus DF statistics.
+        row_tfs = Array(Hash(String, Int32)?).new(len, nil)
+        row_lens = Array(Int32).new(len, 0)
+        df = {} of String => Int64
+        n_docs = 0_i64
+        total_len = 0_i64
+
+        len.times do |i|
+          text = read_string(text_col, i)
+          next if text.nil?
+
+          tokens = analyzer.tokenize(text)
+          tf_map = {} of String => Int32
+          tokens.each do |tok|
+            tf_map[tok] = (tf_map[tok]? || 0) + 1
+          end
+          tf_map.each_key do |tok|
+            df[tok] = (df[tok]? || 0_i64) + 1_i64
+          end
+
+          row_tfs[i] = tf_map
+          row_lens[i] = tokens.size
+          n_docs += 1_i64
+          total_len += tokens.size.to_i64
+        end
+
+        avgdl = n_docs > 0 ? total_len.to_f64 / n_docs.to_f64 : 0.0
+
+        # Pass 2: Score each row using batch-corpus Okapi BM25.
+        const_query = query_col.is_a?(Columnar::ConstantArray)
+        const_query_str = const_query ? read_string(query_col, 0) : nil
+        const_query_terms = const_query_str ? analyzer.tokenize(const_query_str).uniq : nil
+
+        last_query : String? = nil
+        cached_terms : Array(String)? = nil
+
+        builder = Columnar::PrimitiveArrayBuilder(Float64).new(len, pool: pool)
+        begin
+          len.times do |i|
+            tf_map = row_tfs[i]
+            if tf_map.nil?
+              builder.append_null
+              next
+            end
+
+            q_terms = if const_query
+                        const_query_terms
+                      else
+                        q_str = read_string(query_col, i)
+                        if q_str.nil?
+                          nil
+                        elsif q_str == last_query
+                          cached_terms
+                        else
+                          last_query = q_str
+                          cached_terms = analyzer.tokenize(q_str).uniq
+                        end
+                      end
+
+            if q_terms.nil?
+              builder.append_null
+              next
+            end
+
+            if q_terms.empty? || n_docs == 0
+              builder.append(0.0)
+              next
+            end
+
+            dl = row_lens[i]
+            dl_norm = avgdl > 0.0 ? (1.0 - b + b * (dl.to_f64 / avgdl)) : 1.0
+            score = 0.0
+
+            q_terms.each do |term|
+              tf = tf_map[term]?
+              next unless tf
+              doc_freq = df[term]? || 0_i64
+              idf = Math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
+              score += idf * (tf.to_f64 * (k1 + 1.0)) / (tf.to_f64 + k1 * dl_norm)
+            end
+
+            builder.append(score)
+          end
+
+          builder.finish
+        rescue ex
+          builder.release
+          raise ex
+        end
+      end
+    end
+  end
+end
