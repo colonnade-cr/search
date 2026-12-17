@@ -369,4 +369,155 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
       end
     end
   end
+
+  it "enforces max_terms and max_docs cardinality caps and is thread-safe under concurrent fibers" do
+    # 1. max_terms prevents UUID/high-cardinality heap explosion
+    capped_terms = InvertedIndex.new(max_terms: 5_i64)
+    20.times do |i|
+      capped_terms.add_document(i.to_i64, "shared uuid#{i}abc#{i * 17}")
+    end
+    capped_terms.term_count.should eq(5)
+    capped_terms.dropped_terms_count.should be > 0_i64
+    capped_terms.search("shared", limit: 30).size.should eq(20)
+
+    # 2. max_docs bounds total documents while allowing replacement of existing doc_id
+    capped_docs = InvertedIndex.new(max_docs: 3_i64)
+    5.times { |i| capped_docs.add_document(i.to_i64, "doc body #{i}") }
+    capped_docs.doc_count.should eq(3_i64)
+    capped_docs.dropped_docs_count.should eq(2_i64)
+    capped_docs.update_document(1_i64, "updated document alpha")
+    capped_docs.doc_count.should eq(3_i64)
+    capped_docs.search("alpha").map(&.[0]).should eq([1_i64])
+
+    # 3. Concurrent fiber safety (writers + readers)
+    concurrent = InvertedIndex.new
+    done = Channel(Nil).new
+    4.times do |worker|
+      spawn do
+        25.times do |j|
+          did = (worker * 100 + j).to_i64
+          concurrent.add_document(did, "worker#{worker} crystal streaming error #{j}")
+          concurrent.search("crystal streaming", limit: 5)
+          concurrent.search_prefix("work", limit: 5)
+          if j % 5 == 0
+            concurrent.delete_document(did)
+          end
+        end
+        done.send(nil)
+      end
+    end
+    4.times { done.receive }
+    concurrent.doc_count.should eq(80_i64)
+  end
+
+  it "produces identical bm25_score across different batch splits when global CorpusStats are provided" do
+    with_checked_pool do |pool|
+      docs = [
+        "Crystal streaming engine with vectorized execution",
+        "Distributed observability storage engine for logs",
+        "Crystal columnar database and streaming pipelines",
+        "Unrelated document about weather forecasting",
+      ]
+
+      # Build global CorpusStats from the full corpus
+      idx = InvertedIndex.new
+      docs.each_with_index { |txt, i| idx.add_document(i.to_i64, txt) }
+      global_stats = idx.corpus_stats
+
+      schema = Schema.new([
+        Field.new("id", DataType.int64, nullable: false),
+        Field.new("body", DataType.utf8_view, nullable: false),
+      ])
+
+      # Session 1: single batch of all 4 rows
+      s1 = Session.new(runtime_env: RuntimeEnv.new(memory_pool: pool))
+      s1.register_search_functions(corpus_stats: global_stats)
+      b_all = RecordBatch.new(schema, [
+        Int64Array.from_values([0_i64, 1_i64, 2_i64, 3_i64], pool: pool),
+        Utf8ViewArray.from_values(docs, pool: pool),
+      ] of ColumnArray)
+      s1.register_batches("t1", schema, [b_all])
+      r1 = s1.collect(s1.sql("SELECT id, bm25_score(body, 'crystal streaming') AS sc FROM t1 ORDER BY id"))
+      scores_single = r1[0]["sc"].as(Float64Array).to_a.map(&.not_nil!)
+      r1.each(&.release)
+      b_all.release
+
+      # Session 2: split into 4 separate 1-row batches with explicit doc_count/avgdl/df
+      s2 = Session.new(runtime_env: RuntimeEnv.new(memory_pool: pool))
+      s2.register_search_functions(doc_count: global_stats.doc_count, avgdl: global_stats.avgdl, df: global_stats.df)
+      one_row_batches = docs.map_with_index do |txt, i|
+        RecordBatch.new(schema, [
+          Int64Array.from_values([i.to_i64], pool: pool),
+          Utf8ViewArray.from_values([txt], pool: pool),
+        ] of ColumnArray)
+      end
+      s2.register_batches("t2", schema, one_row_batches)
+      r2 = s2.collect(s2.sql("SELECT id, bm25_score(body, 'crystal streaming') AS sc FROM t2 ORDER BY id"))
+      scores_split = [] of Float64
+      r2.each do |b|
+        arr = b["sc"].as(Float64Array)
+        b.row_count.times { |i| scores_split << arr.raw_value(i) }
+      end
+      r2.each(&.release)
+      one_row_batches.each(&.release)
+
+      scores_split.size.should eq(scores_single.size)
+      scores_split.each_with_index do |sc, i|
+        sc.should be_close(scores_single[i], 1e-12)
+      end
+    end
+  end
+
+  it "serializes and deserializes InvertedIndexSegment deterministically with lookup, phrase, prefix, and CRC32 check" do
+    idx = InvertedIndex.new
+    idx.add_document(10_i64, "Building a streaming analytics engine in Crystal")
+    idx.add_document(20_i64, "Crystal analytics for distributed streaming workloads")
+    idx.add_document(30_i64, "Fast streaming analytics with zero-copy buffers")
+    idx.add_document(40_i64, "Databases and datasets for columnar storage")
+
+    seg = idx.to_segment
+    bytes1 = seg.to_bytes
+    bytes2 = seg.to_bytes
+    bytes1.should eq(bytes2) # deterministic!
+
+    # Round-trip via write_to / read_from
+    io = IO::Memory.new
+    seg.write_to(io)
+    io.rewind
+    restored = InvertedIndexSegment.read_from(io)
+
+    restored.doc_count.should eq(4_i64)
+    restored.term_count.should eq(idx.term_count)
+    restored.has_positions?.should be_true
+
+    # Exact term lookup & sorted doc-id lists
+    restored.doc_ids_for("crystal").should eq([10_i64, 20_i64])
+    restored.match_doc_ids("streaming analytics", match_all: true).should eq([10_i64, 20_i64, 30_i64])
+    restored.match_doc_ids("crystal buffers", match_all: false).should eq([10_i64, 20_i64, 30_i64])
+    restored.might_match_query?("streaming crystal", match_all: true).should be_true
+    restored.might_match_query?("crystal databases", match_all: true).should be_false
+
+    # BM25 search parity with in-memory InvertedIndex
+    mem_hits = idx.search("streaming crystal", limit: 10)
+    seg_hits = restored.search("streaming crystal", limit: 10)
+    seg_hits.map(&.[0]).should eq(mem_hits.map(&.[0]))
+    seg_hits.each_with_index { |(_, sc), i| sc.should be_close(mem_hits[i][1], 1e-12) }
+
+    # Exact positional phrase search (including stop-word gap)
+    restored.search_phrase("streaming analytics", limit: 10).map(&.[0]).sort.should eq([10_i64, 30_i64])
+    restored.search_phrase("engine in crystal", limit: 10).map(&.[0]).should eq([10_i64])
+    restored.search_phrase("engine crystal", limit: 10).should be_empty
+
+    # Prefix search over sorted dictionary
+    restored.search_prefix("datab", limit: 10).map(&.[0]).should eq([40_i64])
+    restored.search_prefix("crys", limit: 10).map(&.[0]).sort.should eq([10_i64, 20_i64])
+
+    # CRC32 tamper detection
+    tampered = Bytes.new(bytes1.size)
+    bytes1.copy_to(tampered)
+    tampered[bytes1.size // 2] ^= 0xFF_u8
+    expect_raises(Querious::Error, /CRC32/) do
+      InvertedIndexSegment.from_bytes(tampered)
+    end
+  end
 end

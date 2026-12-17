@@ -1,5 +1,6 @@
 require "querious-engine"
 require "./analyzer"
+require "./segment"
 
 module Querious
   module Search
@@ -19,17 +20,24 @@ module Querious
       getter analyzer : Analyzer
       getter k1 : Float64
       getter b : Float64
+      getter max_terms : Int64?
+      getter max_docs : Int64?
 
+      @mutex = Mutex.new(:reentrant)
       @postings : Hash(String, Hash(Int64, Posting))
       @doc_lengths : Hash(Int64, Int32)
       @doc_terms : Hash(Int64, Array(String))
       @stored_fields : Hash(Int64, Hash(String, String))
       @total_doc_length : Int64
+      @dropped_terms_count : Int64 = 0_i64
+      @dropped_docs_count : Int64 = 0_i64
 
       def initialize(
         @analyzer : Analyzer = Analyzer.new,
         @k1 : Float64 = 1.2,
         @b : Float64 = 0.75,
+        @max_terms : Int64? = nil,
+        @max_docs : Int64? = nil,
       )
         @postings = {} of String => Hash(Int64, Posting)
         @doc_lengths = {} of Int64 => Int32
@@ -38,61 +46,109 @@ module Querious
         @total_doc_length = 0_i64
       end
 
+      def dropped_terms_count : Int64
+        @mutex.synchronize { @dropped_terms_count }
+      end
+
+      def dropped_docs_count : Int64
+        @mutex.synchronize { @dropped_docs_count }
+      end
+
       # Total number of indexed documents.
       def doc_count : Int64
-        @doc_lengths.size.to_i64
+        @mutex.synchronize { @doc_lengths.size.to_i64 }
       end
 
       # Average analyzed token length across all indexed documents.
       def avg_doc_length : Float64
-        n = @doc_lengths.size
-        return 0.0 if n == 0
-        @total_doc_length.to_f64 / n.to_f64
+        @mutex.synchronize do
+          n = @doc_lengths.size
+          return 0.0 if n == 0
+          @total_doc_length.to_f64 / n.to_f64
+        end
       end
 
       # Number of distinct indexed terms in the dictionary.
       def term_count : Int32
-        @postings.size
+        @mutex.synchronize { @postings.size }
       end
 
       # Returns the analyzed token length for `doc_id`, or `nil` if absent.
       def doc_length(doc_id : Int64) : Int32?
-        @doc_lengths[doc_id]?
+        @mutex.synchronize { @doc_lengths[doc_id]? }
       end
 
       # Returns `true` if `doc_id` is currently indexed.
       def has_document?(doc_id : Int64) : Bool
-        @doc_lengths.has_key?(doc_id)
+        @mutex.synchronize { @doc_lengths.has_key?(doc_id) }
       end
 
-      # Returns the posting map (`doc_id => Posting`) for an already-analyzed `term`.
+      # Returns a snapshot of the posting map (`doc_id => Posting`) for an already-analyzed `term`.
       def postings_for(term : String) : Hash(Int64, Posting)?
-        @postings[term]?
+        @mutex.synchronize { @postings[term]?.try(&.dup) }
       end
 
       # Returns optional stored fields associated with `doc_id`, if any.
       def stored_fields(doc_id : Int64) : Hash(String, String)?
-        @stored_fields[doc_id]?
+        @mutex.synchronize { @stored_fields[doc_id]?.try(&.dup) }
       end
 
       # Returns a specific stored field value for `doc_id`, or `nil`.
       def stored_field(doc_id : Int64, key : String) : String?
-        @stored_fields[doc_id]?.try(&.[key]?)
+        @mutex.synchronize { @stored_fields[doc_id]?.try(&.[key]?) }
+      end
+
+      # Extracts global corpus-wide BM25 statistics (`doc_count`, `avgdl`, `df`).
+      def corpus_stats : CorpusStats
+        @mutex.synchronize do
+          n = @doc_lengths.size.to_i64
+          avg = n > 0 ? @total_doc_length.to_f64 / n.to_f64 : 0.0
+          df = Hash(String, Int64).new(initial_capacity: @postings.size)
+          @postings.each { |term, plist| df[term] = plist.size.to_i64 }
+          CorpusStats.new(n, avg, df)
+        end
+      end
+
+      # Freezes the current index state into an immutable, binary-serializable
+      # `InvertedIndexSegment` for cold-storage persistence.
+      def to_segment(include_positions : Bool = true) : InvertedIndexSegment
+        @mutex.synchronize do
+          sorted_docs = @doc_lengths.keys.sort!
+          sorted_doc_lens = Array(Int32).new(sorted_docs.size) { |i| @doc_lengths[sorted_docs[i]] }
+
+          sorted_terms = @postings.keys.sort!
+          sorted_postings = Array(Array(SegmentPosting)).new(sorted_terms.size) do |i|
+            plist = @postings[sorted_terms[i]]
+            arr = Array(SegmentPosting).new(plist.size)
+            plist.each do |did, p|
+              arr << SegmentPosting.new(did, p.tf, include_positions ? p.positions.dup : [] of Int32)
+            end
+            arr.sort_by!(&.doc_id)
+            arr
+          end
+
+          InvertedIndexSegment.new(
+            sorted_terms,
+            sorted_postings,
+            sorted_docs,
+            sorted_doc_lens,
+            @total_doc_length,
+            analyzer: @analyzer,
+            k1: @k1,
+            b: @b,
+            has_positions: include_positions,
+          )
+        end
       end
 
       # Indexes a document under `doc_id`. If `doc_id` already exists, replaces it.
+      # Respects optional `max_docs` and `max_terms` cardinality caps.
       def add_document(
         doc_id : Int64,
         text : String,
         fields : Hash(String, String)? = nil,
       ) : Nil
-        delete_document(doc_id) if @doc_lengths.has_key?(doc_id)
-
         tokens = @analyzer.tokenize_with_positions(text)
-        doc_len = tokens.size
-        @doc_lengths[doc_id] = doc_len
-        @total_doc_length += doc_len.to_i64
-
         term_positions = {} of String => Array(Int32)
         tokens.each do |term, pos|
           list = term_positions[term]?
@@ -103,24 +159,52 @@ module Querious
           end
         end
 
-        unique_terms = Array(String).new(term_positions.size)
-        term_positions.each do |term, positions|
-          unique_terms << term
-          plist = @postings[term]?
-          unless plist
-            plist = {} of Int64 => Posting
-            @postings[term] = plist
+        @mutex.synchronize do
+          replacing = @doc_lengths.has_key?(doc_id)
+          if !replacing
+            if cap = @max_docs
+              if @doc_lengths.size.to_i64 >= cap
+                @dropped_docs_count += 1_i64
+                return
+              end
+            end
+          else
+            delete_document_unlocked(doc_id)
           end
-          plist[doc_id] = Posting.new(positions.size, positions)
-        end
 
-        @doc_terms[doc_id] = unique_terms
-        @stored_fields[doc_id] = fields.dup if fields
+          doc_len = tokens.size
+          @doc_lengths[doc_id] = doc_len
+          @total_doc_length += doc_len.to_i64
+
+          unique_terms = Array(String).new(term_positions.size)
+          term_positions.each do |term, positions|
+            plist = @postings[term]?
+            unless plist
+              if tcap = @max_terms
+                if @postings.size.to_i64 >= tcap
+                  @dropped_terms_count += 1_i64
+                  next
+                end
+              end
+              plist = {} of Int64 => Posting
+              @postings[term] = plist
+            end
+            unique_terms << term
+            plist[doc_id] = Posting.new(positions.size, positions)
+          end
+
+          @doc_terms[doc_id] = unique_terms
+          @stored_fields[doc_id] = fields.dup if fields
+        end
       end
 
       # Removes `doc_id` from the index, updating document counts and posting lists.
       # Returns `true` if the document existed and was removed.
       def delete_document(doc_id : Int64) : Bool
+        @mutex.synchronize { delete_document_unlocked(doc_id) }
+      end
+
+      private def delete_document_unlocked(doc_id : Int64) : Bool
         doc_len = @doc_lengths.delete(doc_id)
         return false unless doc_len
 
@@ -145,8 +229,10 @@ module Querious
         text : String,
         fields : Hash(String, String)? = nil,
       ) : Nil
-        delete_document(doc_id)
-        add_document(doc_id, text, fields: fields)
+        @mutex.synchronize do
+          delete_document_unlocked(doc_id)
+          add_document(doc_id, text, fields: fields)
+        end
       end
 
       # Searches the index using Okapi BM25 ranking.
@@ -156,105 +242,127 @@ module Querious
         query : String,
         limit : Int32 = 10,
         match_all : Bool = false,
+        corpus_stats : CorpusStats? = nil,
       ) : Array({Int64, Float64})
-        return [] of {Int64, Float64} if limit <= 0 || @doc_lengths.empty?
-
+        return [] of {Int64, Float64} if limit <= 0
         terms = @analyzer.tokenize(query).uniq
         return [] of {Int64, Float64} if terms.empty?
 
-        if match_all
-          search_conjunctive(terms, limit)
-        else
-          search_disjunctive(terms, limit)
+        @mutex.synchronize do
+          return [] of {Int64, Float64} if @doc_lengths.empty?
+          if match_all
+            search_conjunctive(terms, limit, corpus_stats)
+          else
+            search_disjunctive(terms, limit, corpus_stats)
+          end
         end
       end
 
       # Exact consecutive positional phrase search ranked by BM25.
       # Preserves token position gaps across stop words.
-      def search_phrase(phrase : String, limit : Int32 = 10) : Array({Int64, Float64})
-        return [] of {Int64, Float64} if limit <= 0 || @doc_lengths.empty?
-
+      def search_phrase(
+        phrase : String,
+        limit : Int32 = 10,
+        corpus_stats : CorpusStats? = nil,
+      ) : Array({Int64, Float64})
+        return [] of {Int64, Float64} if limit <= 0
         phrase_tokens = @analyzer.tokenize_with_positions(phrase)
         return [] of {Int64, Float64} if phrase_tokens.empty?
 
-        if phrase_tokens.size == 1
-          return search_disjunctive([phrase_tokens[0][0]], limit)
-        end
+        @mutex.synchronize do
+          return [] of {Int64, Float64} if @doc_lengths.empty?
 
-        first_pos = phrase_tokens[0][1]
-        posting_lists = Array(Hash(Int64, Posting)).new(phrase_tokens.size)
-        rel_offsets = Array(Int32).new(phrase_tokens.size)
-
-        phrase_tokens.each do |term, pos|
-          plist = @postings[term]?
-          return [] of {Int64, Float64} unless plist
-          posting_lists << plist
-          rel_offsets << (pos - first_pos)
-        end
-
-        # Intersect candidates starting from the smallest posting list.
-        smallest = posting_lists.min_by(&.size)
-        unique_terms = phrase_tokens.map(&.[0]).uniq
-        scored = [] of {Int64, Float64}
-
-        n = doc_count
-        avgdl = avg_doc_length
-
-        smallest.each_key do |doc_id|
-          next unless posting_lists.all? { |pl| pl.has_key?(doc_id) }
-
-          first_positions = posting_lists[0][doc_id].positions
-          matched = first_positions.any? do |start_pos|
-            all_aligned = true
-            i = 1
-            while i < posting_lists.size
-              target = start_pos + rel_offsets[i]
-              unless has_position?(posting_lists[i][doc_id].positions, target)
-                all_aligned = false
-                break
-              end
-              i += 1
-            end
-            all_aligned
+          if phrase_tokens.size == 1
+            return search_disjunctive([phrase_tokens[0][0]], limit, corpus_stats)
           end
 
-          next unless matched
+          first_pos = phrase_tokens[0][1]
+          posting_lists = Array(Hash(Int64, Posting)).new(phrase_tokens.size)
+          rel_offsets = Array(Int32).new(phrase_tokens.size)
 
-          score = bm25_doc_score(doc_id, unique_terms, n, avgdl)
-          scored << {doc_id, score}
+          phrase_tokens.each do |term, pos|
+            plist = @postings[term]?
+            return [] of {Int64, Float64} unless plist
+            posting_lists << plist
+            rel_offsets << (pos - first_pos)
+          end
+
+          # Intersect candidates starting from the smallest posting list.
+          smallest = posting_lists.min_by(&.size)
+          unique_terms = phrase_tokens.map(&.[0]).uniq
+          scored = [] of {Int64, Float64}
+
+          n = corpus_stats ? corpus_stats.doc_count : @doc_lengths.size.to_i64
+          avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @doc_lengths.size.to_f64)
+
+          smallest.each_key do |doc_id|
+            next unless posting_lists.all? { |pl| pl.has_key?(doc_id) }
+
+            first_positions = posting_lists[0][doc_id].positions
+            matched = first_positions.any? do |start_pos|
+              all_aligned = true
+              i = 1
+              while i < posting_lists.size
+                target = start_pos + rel_offsets[i]
+                unless has_position?(posting_lists[i][doc_id].positions, target)
+                  all_aligned = false
+                  break
+                end
+                i += 1
+              end
+              all_aligned
+            end
+
+            next unless matched
+
+            score = bm25_doc_score(doc_id, unique_terms, n, avgdl, corpus_stats)
+            scored << {doc_id, score}
+          end
+
+          rank_and_limit(scored, limit)
         end
-
-        rank_and_limit(scored, limit)
       end
 
       # Prefix search matching all indexed terms starting with each normalized
       # prefix token, ranked by BM25.
-      def search_prefix(prefix : String, limit : Int32 = 10) : Array({Int64, Float64})
-        return [] of {Int64, Float64} if limit <= 0 || @doc_lengths.empty?
-
+      def search_prefix(
+        prefix : String,
+        limit : Int32 = 10,
+        corpus_stats : CorpusStats? = nil,
+      ) : Array({Int64, Float64})
+        return [] of {Int64, Float64} if limit <= 0
         prefixes = @analyzer.normalize_prefixes(prefix).uniq
         return [] of {Int64, Float64} if prefixes.empty?
 
-        matched_terms = [] of String
-        @postings.each_key do |term|
-          if prefixes.any? { |p| term.starts_with?(p) }
-            matched_terms << term
-          end
-        end
+        @mutex.synchronize do
+          return [] of {Int64, Float64} if @doc_lengths.empty?
 
-        return [] of {Int64, Float64} if matched_terms.empty?
-        search_disjunctive(matched_terms, limit)
+          matched_terms = [] of String
+          @postings.each_key do |term|
+            if prefixes.any? { |p| term.starts_with?(p) }
+              matched_terms << term
+            end
+          end
+
+          return [] of {Int64, Float64} if matched_terms.empty?
+          search_disjunctive(matched_terms, limit, corpus_stats)
+        end
       end
 
-      private def search_disjunctive(terms : Array(String), limit : Int32) : Array({Int64, Float64})
+      private def search_disjunctive(
+        terms : Array(String),
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+      ) : Array({Int64, Float64})
         scores = {} of Int64 => Float64
-        n = doc_count
-        avgdl = avg_doc_length
+        n = corpus_stats ? corpus_stats.doc_count : @doc_lengths.size.to_i64
+        avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @doc_lengths.size.to_f64)
 
         terms.each do |term|
           plist = @postings[term]?
           next unless plist
-          idf = compute_idf(n, plist.size.to_i64)
+          df = corpus_stats ? (corpus_stats.df[term]? || plist.size.to_i64) : plist.size.to_i64
+          idf = compute_idf(n, df)
           plist.each do |doc_id, posting|
             dl = @doc_lengths[doc_id]
             term_score = idf * compute_tf_component(posting.tf, dl, avgdl)
@@ -268,7 +376,11 @@ module Querious
         rank_and_limit(scored, limit)
       end
 
-      private def search_conjunctive(terms : Array(String), limit : Int32) : Array({Int64, Float64})
+      private def search_conjunctive(
+        terms : Array(String),
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+      ) : Array({Int64, Float64})
         lists = Array(Hash(Int64, Posting)).new(terms.size)
         terms.each do |term|
           plist = @postings[term]?
@@ -277,13 +389,13 @@ module Querious
         end
 
         smallest = lists.min_by(&.size)
-        n = doc_count
-        avgdl = avg_doc_length
+        n = corpus_stats ? corpus_stats.doc_count : @doc_lengths.size.to_i64
+        avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @doc_lengths.size.to_f64)
         scored = [] of {Int64, Float64}
 
         smallest.each_key do |doc_id|
           next unless lists.all? { |pl| pl.has_key?(doc_id) }
-          scored << {doc_id, bm25_doc_score(doc_id, terms, n, avgdl)}
+          scored << {doc_id, bm25_doc_score(doc_id, terms, n, avgdl, corpus_stats)}
         end
 
         rank_and_limit(scored, limit)
@@ -294,6 +406,7 @@ module Querious
         terms : Array(String),
         n : Int64,
         avgdl : Float64,
+        corpus_stats : CorpusStats?,
       ) : Float64
         dl = @doc_lengths[doc_id]
         total = 0.0
@@ -302,7 +415,8 @@ module Querious
           next unless plist
           posting = plist[doc_id]?
           next unless posting
-          idf = compute_idf(n, plist.size.to_i64)
+          df = corpus_stats ? (corpus_stats.df[term]? || plist.size.to_i64) : plist.size.to_i64
+          idf = compute_idf(n, df)
           total += idf * compute_tf_component(posting.tf, dl, avgdl)
         end
         total

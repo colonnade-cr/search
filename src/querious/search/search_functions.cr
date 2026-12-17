@@ -1,19 +1,37 @@
 require "querious-engine"
 require "./analyzer"
+require "./segment"
 
 module Querious
   module Search
     # Registers vectorized full-text search SQL UDFs (`fts_match`,
     # `fts_match_any`, `bm25_score`) onto `session`.
+    #
+    # Optionally accepts global corpus-wide BM25 stats (`corpus_stats` or explicit
+    # `doc_count`, `avgdl`, `df`) so `bm25_score` produces consistent rankings across
+    # batches and cold storage segments.
     def self.register_all(
       session : Session,
       analyzer : Analyzer = Analyzer.new,
       k1 : Float64 = 1.2,
       b : Float64 = 0.75,
+      corpus_stats : CorpusStats? = nil,
+      doc_count : Int64? = nil,
+      avgdl : Float64? = nil,
+      df : Hash(String, Int64)? = nil,
     ) : Nil
       register_fts_match(session, analyzer, "fts_match", match_all: true)
       register_fts_match(session, analyzer, "fts_match_any", match_all: false)
-      register_bm25_score(session, analyzer, k1, b)
+      register_bm25_score(
+        session,
+        analyzer,
+        k1,
+        b,
+        corpus_stats: corpus_stats,
+        doc_count: doc_count,
+        avgdl: avgdl,
+        df: df,
+      )
     end
 
     private def self.read_string(arr : Columnar::ColumnArray, row : Int32) : String?
@@ -121,7 +139,15 @@ module Querious
       analyzer : Analyzer,
       k1 : Float64,
       b : Float64,
+      corpus_stats : CorpusStats? = nil,
+      doc_count : Int64? = nil,
+      avgdl : Float64? = nil,
+      df : Hash(String, Int64)? = nil,
     ) : Nil
+      global_n = doc_count || corpus_stats.try(&.doc_count)
+      global_avgdl = avgdl || corpus_stats.try(&.avgdl)
+      global_df = df || corpus_stats.try(&.df)
+
       session.register_udf("bm25_score", Columnar::DataType.float64) do |args, pool|
         unless args.size == 2
           raise ArgumentError.new("bm25_score expects 2 arguments (text, query)")
@@ -132,11 +158,11 @@ module Querious
         len = text_col.length
 
         # Pass 1: Tokenize batch documents to collect per-row TF, doc lengths,
-        # and batch-corpus DF statistics.
+        # and fallback batch-corpus DF statistics when global stats aren't supplied.
         row_tfs = Array(Hash(String, Int32)?).new(len, nil)
         row_lens = Array(Int32).new(len, 0)
-        df = {} of String => Int64
-        n_docs = 0_i64
+        batch_df = {} of String => Int64
+        batch_docs = 0_i64
         total_len = 0_i64
 
         len.times do |i|
@@ -148,19 +174,23 @@ module Querious
           tokens.each do |tok|
             tf_map[tok] = (tf_map[tok]? || 0) + 1
           end
-          tf_map.each_key do |tok|
-            df[tok] = (df[tok]? || 0_i64) + 1_i64
+          unless global_df
+            tf_map.each_key do |tok|
+              batch_df[tok] = (batch_df[tok]? || 0_i64) + 1_i64
+            end
           end
 
           row_tfs[i] = tf_map
           row_lens[i] = tokens.size
-          n_docs += 1_i64
+          batch_docs += 1_i64
           total_len += tokens.size.to_i64
         end
 
-        avgdl = n_docs > 0 ? total_len.to_f64 / n_docs.to_f64 : 0.0
+        n_docs = global_n || batch_docs
+        eff_avgdl = global_avgdl || (batch_docs > 0 ? total_len.to_f64 / batch_docs.to_f64 : 0.0)
+        eff_df = global_df || batch_df
 
-        # Pass 2: Score each row using batch-corpus Okapi BM25.
+        # Pass 2: Score each row using Okapi BM25.
         const_query = query_col.is_a?(Columnar::ConstantArray)
         const_query_str = const_query ? read_string(query_col, 0) : nil
         const_query_terms = const_query_str ? analyzer.tokenize(const_query_str).uniq : nil
@@ -202,13 +232,13 @@ module Querious
             end
 
             dl = row_lens[i]
-            dl_norm = avgdl > 0.0 ? (1.0 - b + b * (dl.to_f64 / avgdl)) : 1.0
+            dl_norm = eff_avgdl > 0.0 ? (1.0 - b + b * (dl.to_f64 / eff_avgdl)) : 1.0
             score = 0.0
 
             q_terms.each do |term|
               tf = tf_map[term]?
               next unless tf
-              doc_freq = df[term]? || 0_i64
+              doc_freq = eff_df[term]? || 0_i64
               idf = Math.log(1.0 + (n_docs - doc_freq + 0.5) / (doc_freq + 0.5))
               score += idf * (tf.to_f64 * (k1 + 1.0)) / (tf.to_f64 + k1 * dl_norm)
             end
