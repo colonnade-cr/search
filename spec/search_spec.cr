@@ -582,8 +582,8 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
     forged.write_bytes(0_u64, IO::ByteFormat::LittleEndian) # total_doc_length
     forged.write_bytes(1.2_f64, IO::ByteFormat::LittleEndian)
     forged.write_bytes(0.75_f64, IO::ByteFormat::LittleEndian)
-    forged.write_byte(0_u8) # analyzer flags
-    forged.write_byte(1_u8) # min_token_length
+    forged.write_byte(0_u8)                                           # analyzer flags
+    forged.write_byte(1_u8)                                           # min_token_length
     forged.write_bytes(0x7FFF_FFFF_u32, IO::ByteFormat::LittleEndian) # bogus huge doc_table_count
     body = forged.to_slice
     crc = Digest::CRC32.checksum(body)

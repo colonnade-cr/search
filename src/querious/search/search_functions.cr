@@ -157,14 +157,14 @@ module Querious
         const_query = query_col.is_a?(Columnar::ConstantArray)
         const_query_str = const_query ? read_string(query_col, 0) : nil
         const_parsed : Query? = if const_query_str
-                                  begin
-                                    QueryParser.parse(const_query_str)
-                                  rescue ArgumentError
-                                    nil
-                                  end
-                                else
-                                  nil
-                                end
+          begin
+            QueryParser.parse(const_query_str)
+          rescue ArgumentError
+            nil
+          end
+        else
+          nil
+        end
 
         last_query : String? = nil
         cached_parsed : Query? = nil

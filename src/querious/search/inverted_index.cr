@@ -1176,137 +1176,152 @@ module Querious
         slop : Int32,
         corpus_stats : CorpusStats?,
       ) : Array({Int64, Float64})
+        phrase_tids = Array(Int32).new(8)
+        phrase_positions = Array(Int32).new(8)
+        missing = false
 
-          phrase_tids = Array(Int32).new(8)
-          phrase_positions = Array(Int32).new(8)
-          missing = false
-
-          @analyzer.each_analyzed_term_bytes(phrase) do |term_bytes, pos|
-            tid = lookup_term_id_bytes(term_bytes)
-            if tid < 0
-              missing = true
-              next
-            end
-            phrase_tids << tid
-            phrase_positions << pos
+        @analyzer.each_analyzed_term_bytes(phrase) do |term_bytes, pos|
+          tid = lookup_term_id_bytes(term_bytes)
+          if tid < 0
+            missing = true
+            next
           end
+          phrase_tids << tid
+          phrase_positions << pos
+        end
 
-          return [] of {Int64, Float64} if missing || phrase_tids.empty?
+        return [] of {Int64, Float64} if missing || phrase_tids.empty?
 
-          if phrase_tids.size == 1
-            return search_disjunctive_tids(phrase_tids, limit, corpus_stats)
+        if phrase_tids.size == 1
+          return search_disjunctive_tids(phrase_tids, limit, corpus_stats)
+        end
+
+        first_pos = phrase_positions[0]
+        pcount = phrase_tids.size
+        lists = Array(TermPostingList).new(pcount) { |i| @term_lists[phrase_tids[i]] }
+        rel_offsets = Array(Int32).new(pcount) { |i| phrase_positions[i] - first_pos }
+
+        # Choose smallest posting list to drive intersection
+        smallest_idx = 0
+        i = 1
+        while i < pcount
+          if lists[i].idocs.size < lists[smallest_idx].idocs.size
+            smallest_idx = i
           end
+          i += 1
+        end
 
-          first_pos = phrase_positions[0]
-          pcount = phrase_tids.size
-          lists = Array(TermPostingList).new(pcount) { |i| @term_lists[phrase_tids[i]] }
-          rel_offsets = Array(Int32).new(pcount) { |i| phrase_positions[i] - first_pos }
+        # Deduplicate term IDs and precompute IDFs ONCE outside the candidate loop
+        unique_tids = Array(Int32).new(pcount)
+        phrase_tids.each { |t| unique_tids << t unless unique_tids.includes?(t) }
+        u_lists = Array(TermPostingList).new(unique_tids.size) { |idx| @term_lists[unique_tids[idx]] }
 
-          # Choose smallest posting list to drive intersection
-          smallest_idx = 0
-          i = 1
-          while i < pcount
-            if lists[i].idocs.size < lists[smallest_idx].idocs.size
-              smallest_idx = i
-            end
-            i += 1
-          end
+        n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
+        avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @live_doc_count.to_f64)
+        u_idfs = Array(Float64).new(unique_tids.size) do |idx|
+          tid = unique_tids[idx]
+          df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || u_lists[idx].live_count.to_i64) : u_lists[idx].live_count.to_i64
+          compute_idf(n, df)
+        end
 
-          # Deduplicate term IDs and precompute IDFs ONCE outside the candidate loop
-          unique_tids = Array(Int32).new(pcount)
-          phrase_tids.each { |t| unique_tids << t unless unique_tids.includes?(t) }
-          u_lists = Array(TermPostingList).new(unique_tids.size) { |idx| @term_lists[unique_tids[idx]] }
+        one_minus_b = 1.0 - @b
+        b_over_avgdl = avgdl > 0.0 ? (@b / avgdl) : 0.0
+        k1 = @k1
+        k1_plus_1 = k1 + 1.0
 
-          n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
-          avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @live_doc_count.to_f64)
-          u_idfs = Array(Float64).new(unique_tids.size) do |idx|
-            tid = unique_tids[idx]
-            df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || u_lists[idx].live_count.to_i64) : u_lists[idx].live_count.to_i64
-            compute_idf(n, df)
-          end
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
 
-          one_minus_b = 1.0 - @b
-          b_over_avgdl = avgdl > 0.0 ? (@b / avgdl) : 0.0
-          k1 = @k1
-          k1_plus_1 = k1 + 1.0
+        # Maintain cursor per posting list for O(N) synchronized merge intersection
+        cursors = Array(Int32).new(pcount, 0)
+        found_pos = Array(Int32).new(pcount, 0)
+        cptr = cursors.to_unsafe
+        fptr = found_pos.to_unsafe
+        lptr = lists.to_unsafe
+        roffs = rel_offsets.to_unsafe
 
-          del = @idoc_deleted.to_unsafe
-          no_del = !@has_deletions
-          dids_all = @idoc_to_doc_id.to_unsafe
-          dlens_all = @idoc_lengths.to_unsafe
+        driver = lists[smallest_idx]
+        d_idocs = driver.idocs.to_unsafe
+        d_len = driver.idocs.size
 
-          # Maintain cursor per posting list for O(N) synchronized merge intersection
-          cursors = Array(Int32).new(pcount, 0)
-          found_pos = Array(Int32).new(pcount, 0)
-          cptr = cursors.to_unsafe
-          fptr = found_pos.to_unsafe
-          lptr = lists.to_unsafe
-          roffs = rel_offsets.to_unsafe
+        heap = @top_heap
+        heap.clear
+        min_score = -Float64::INFINITY
 
-          driver = lists[smallest_idx]
-          d_idocs = driver.idocs.to_unsafe
-          d_len = driver.idocs.size
+        di = 0
+        while di < d_len
+          idoc = d_idocs[di]
+          di += 1
+          next unless no_del || !del[idoc]
 
-          heap = @top_heap
-          heap.clear
-          min_score = -Float64::INFINITY
-
-          di = 0
-          while di < d_len
-            idoc = d_idocs[di]
-            di += 1
-            next unless no_del || !del[idoc]
-
-            # Advance all other posting lists to >= idoc using galloping/linear advance
-            all_have = true
-            li = 0
-            while li < pcount
-              if li == smallest_idx
-                fptr[li] = di - 1
-              else
-                pl = lptr[li]
-                arr = pl.idocs.to_unsafe
-                alen = pl.idocs.size
-                cur = cptr[li]
-                # Gallop forward if far behind
-                if cur < alen && arr[cur] < idoc
-                  step = 1
-                  while cur + step < alen && arr[cur + step] < idoc
-                    cur += step
-                    step <<= 1
-                  end
-                  lo = cur
-                  hi = Math.min(cur + step, alen - 1)
-                  while lo <= hi
-                    mid = lo + ((hi - lo) >> 1)
-                    if arr[mid] < idoc
-                      lo = mid + 1
-                    else
-                      hi = mid - 1
-                    end
-                  end
-                  cur = lo
-                  cptr[li] = cur
+          # Advance all other posting lists to >= idoc using galloping/linear advance
+          all_have = true
+          li = 0
+          while li < pcount
+            if li == smallest_idx
+              fptr[li] = di - 1
+            else
+              pl = lptr[li]
+              arr = pl.idocs.to_unsafe
+              alen = pl.idocs.size
+              cur = cptr[li]
+              # Gallop forward if far behind
+              if cur < alen && arr[cur] < idoc
+                step = 1
+                while cur + step < alen && arr[cur + step] < idoc
+                  cur += step
+                  step <<= 1
                 end
-                if cur >= alen || arr[cur] != idoc
-                  all_have = false
-                  break
+                lo = cur
+                hi = Math.min(cur + step, alen - 1)
+                while lo <= hi
+                  mid = lo + ((hi - lo) >> 1)
+                  if arr[mid] < idoc
+                    lo = mid + 1
+                  else
+                    hi = mid - 1
+                  end
                 end
-                fptr[li] = cur
+                cur = lo
+                cptr[li] = cur
               end
-              li += 1
+              if cur >= alen || arr[cur] != idoc
+                all_have = false
+                break
+              end
+              fptr[li] = cur
             end
-            next unless all_have
+            li += 1
+          end
+          next unless all_have
 
-            # Verify exact consecutive (slop == 0) or sloppy (slop > 0) positional alignment
-            matched = if slop == 0
-                        pl0 = lptr[0]
-                        p0_idx = fptr[0]
-                        tf0 = pl0.tfs.to_unsafe[p0_idx]
+          # Verify exact consecutive (slop == 0) or sloppy (slop > 0) positional alignment
+          matched = if slop == 0
+                      pl0 = lptr[0]
+                      p0_idx = fptr[0]
+                      tf0 = pl0.tfs.to_unsafe[p0_idx]
 
-                        found = false
-                        if tf0 == 1
-                          start_pos = pl0.pos_or_off.to_unsafe[p0_idx]
+                      found = false
+                      if tf0 == 1
+                        start_pos = pl0.pos_or_off.to_unsafe[p0_idx]
+                        all_aligned = true
+                        li = 1
+                        while li < pcount
+                          unless lptr[li].has_position_at?(fptr[li], start_pos + roffs[li])
+                            all_aligned = false
+                            break
+                          end
+                          li += 1
+                        end
+                        found = all_aligned
+                      else
+                        ps0 = pl0.pos_or_off.to_unsafe[p0_idx]
+                        pos0_ptr = pl0.extra_positions.to_unsafe
+                        k = 0
+                        while k < tf0
+                          start_pos = pos0_ptr[ps0 + k]
                           all_aligned = true
                           li = 1
                           while li < pcount
@@ -1316,82 +1331,66 @@ module Querious
                             end
                             li += 1
                           end
-                          found = all_aligned
-                        else
-                          ps0 = pl0.pos_or_off.to_unsafe[p0_idx]
-                          pos0_ptr = pl0.extra_positions.to_unsafe
-                          k = 0
-                          while k < tf0
-                            start_pos = pos0_ptr[ps0 + k]
-                            all_aligned = true
-                            li = 1
-                            while li < pcount
-                              unless lptr[li].has_position_at?(fptr[li], start_pos + roffs[li])
-                                all_aligned = false
-                                break
-                              end
-                              li += 1
-                            end
-                            if all_aligned
-                              found = true
-                              break
-                            end
-                            k += 1
+                          if all_aligned
+                            found = true
+                            break
                           end
+                          k += 1
                         end
-                        found
-                      else
-                        single_storage = Array(Int32).new(pcount, 0)
-                        pos_lists = Array(Slice(Int32)).new(pcount)
-                        li = 0
-                        while li < pcount
-                          pl = lptr[li]
-                          pidx = fptr[li]
-                          tf = pl.tfs.to_unsafe[pidx]
-                          if tf == 1
-                            single_storage[li] = pl.pos_or_off.to_unsafe[pidx]
-                            pos_lists << Slice.new(single_storage.to_unsafe + li, 1)
-                          else
-                            ps = pl.pos_or_off.to_unsafe[pidx]
-                            pos_lists << Slice.new(pl.extra_positions.to_unsafe + ps, tf)
-                          end
-                          li += 1
-                        end
-                        Search.sloppy_phrase_match?(pos_lists, rel_offsets, slop)
                       end
-            next unless matched
+                      found
+                    else
+                      single_storage = Array(Int32).new(pcount, 0)
+                      pos_lists = Array(Slice(Int32)).new(pcount)
+                      li = 0
+                      while li < pcount
+                        pl = lptr[li]
+                        pidx = fptr[li]
+                        tf = pl.tfs.to_unsafe[pidx]
+                        if tf == 1
+                          single_storage[li] = pl.pos_or_off.to_unsafe[pidx]
+                          pos_lists << Slice.new(single_storage.to_unsafe + li, 1)
+                        else
+                          ps = pl.pos_or_off.to_unsafe[pidx]
+                          pos_lists << Slice.new(pl.extra_positions.to_unsafe + ps, tf)
+                        end
+                        li += 1
+                      end
+                      Search.sloppy_phrase_match?(pos_lists, rel_offsets, slop)
+                    end
+          next unless matched
 
-            # Score matching doc using precomputed IDFs
-            dl = dlens_all[idoc]
-            dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
-            k1_dl = k1 * dl_norm
-            score = 0.0
-            if unique_tids.size == pcount
-              # Common case: all phrase terms are distinct — we ALREADY have posting indices in fptr!
-              li = 0
-              while li < pcount
-                tf = lptr[li].tfs.to_unsafe[fptr[li]].to_f64
-                score += u_idfs.to_unsafe[li] * (tf * k1_plus_1) / (tf + k1_dl)
-                li += 1
-              end
-            else
-              ui = 0
-              ulen = u_lists.size
-              while ui < ulen
-                pidx = u_lists.to_unsafe[ui].find_idoc_index(idoc)
-                if pidx >= 0
-                  tf = u_lists.to_unsafe[ui].tfs.to_unsafe[pidx].to_f64
-                  score += u_idfs.to_unsafe[ui] * (tf * k1_plus_1) / (tf + k1_dl)
-                end
-                ui += 1
-              end
+          # Score matching doc using precomputed IDFs
+          dl = dlens_all[idoc]
+          dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
+          k1_dl = k1 * dl_norm
+          score = 0.0
+          if unique_tids.size == pcount
+            # Common case: all phrase terms are distinct — we ALREADY have posting indices in fptr!
+            li = 0
+            while li < pcount
+              tf = lptr[li].tfs.to_unsafe[fptr[li]].to_f64
+              score += u_idfs.to_unsafe[li] * (tf * k1_plus_1) / (tf + k1_dl)
+              li += 1
             end
-
-            did = dids_all[idoc]
-            min_score = top_k_push(heap, limit, did, score, min_score)
+          else
+            ui = 0
+            ulen = u_lists.size
+            while ui < ulen
+              pidx = u_lists.to_unsafe[ui].find_idoc_index(idoc)
+              if pidx >= 0
+                tf = u_lists.to_unsafe[ui].tfs.to_unsafe[pidx].to_f64
+                score += u_idfs.to_unsafe[ui] * (tf * k1_plus_1) / (tf + k1_dl)
+              end
+              ui += 1
+            end
           end
 
-          top_k_finish(heap)
+          did = dids_all[idoc]
+          min_score = top_k_push(heap, limit, did, score, min_score)
+        end
+
+        top_k_finish(heap)
       end
 
       # Prefix search matching all indexed terms starting with each normalized

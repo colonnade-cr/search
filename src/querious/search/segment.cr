@@ -54,12 +54,12 @@ module Querious
     # token positions) and an IEEE CRC32 integrity checksum.
     class InvertedIndexSegment
       MAGIC                 = Bytes[81, 70, 84, 83] # "QFTS"
-      VERSION_V1            = 1_u16
-      VERSION               = 2_u16
+      VERSION_V1            =      1_u16
+      VERSION               =      2_u16
       FLAG_POSITIONS        = 0x0001_u16
       FLAG_CUSTOM_STOPWORDS = 0x0002_u16
-      ANALYZER_STOP         = 0x01_u8
-      ANALYZER_STEM         = 0x02_u8
+      ANALYZER_STOP         =    0x01_u8
+      ANALYZER_STEM         =    0x02_u8
 
       getter analyzer : Analyzer
       getter k1 : Float64

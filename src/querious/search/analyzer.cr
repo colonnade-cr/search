@@ -396,14 +396,14 @@ module Querious
         return len if len <= 2
 
         # Step 1a: Plurals
-        if buf[len - 1] == 0x73_u8 # 's'
+        if buf[len - 1] == 0x73_u8                                                # 's'
           if len > 4 && ends_with4?(buf, len, 0x73_u8, 0x73_u8, 0x65_u8, 0x73_u8) # "sses"
             len -= 2
           elsif len > 3 && ends_with3?(buf, len, 0x69_u8, 0x65_u8, 0x73_u8) # "ies"
             len -= 2
           elsif len > 4 && buf[len - 2] == 0x65_u8 && (
-                  buf[len - 3] == 0x78_u8 || # "xes"
-                  buf[len - 3] == 0x7A_u8 || # "zes"
+                  buf[len - 3] == 0x78_u8 ||                                                        # "xes"
+                  buf[len - 3] == 0x7A_u8 ||                                                        # "zes"
                   (buf[len - 3] == 0x68_u8 && (buf[len - 4] == 0x63_u8 || buf[len - 4] == 0x73_u8)) # "ches"/"shes"
                 )
             len -= 2
@@ -417,7 +417,7 @@ module Querious
 
         # Step 1b: Past tense / progressive (-eed, -ed, -ing)
         last = buf[len - 1]
-        if last == 0x64_u8 # 'd'
+        if last == 0x64_u8                                    # 'd'
           if ends_with3?(buf, len, 0x65_u8, 0x65_u8, 0x64_u8) # "eed"
             base_len = len - 3
             len -= 1 if base_len >= 2 && contains_vowel_bytes?(buf, base_len)
@@ -453,8 +453,8 @@ module Querious
                   buf[len - 2] == 0x6F_u8
               len -= 3 if contains_vowel_bytes?(buf, len - 5)
             end
-          when 0x73_u8 # 's' -> "fulness" | "ousness" | "iveness" | "ness"
-            if len >= 7 && ends_with4?(buf, len, 0x6E_u8, 0x65_u8, 0x73_u8, 0x73_u8) # "ness"
+          when 0x73_u8                                                                                      # 's' -> "fulness" | "ousness" | "iveness" | "ness"
+            if len >= 7 && ends_with4?(buf, len, 0x6E_u8, 0x65_u8, 0x73_u8, 0x73_u8)                        # "ness"
               if len >= 10 && buf[len - 7] == 0x66_u8 && buf[len - 6] == 0x75_u8 && buf[len - 5] == 0x6C_u8 # "fulness"
                 len -= 4 if contains_vowel_bytes?(buf, len - 7)
               elsif len >= 10 && buf[len - 7] == 0x6F_u8 && buf[len - 6] == 0x75_u8 && buf[len - 5] == 0x73_u8 # "ousness"
