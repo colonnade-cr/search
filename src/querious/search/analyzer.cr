@@ -23,10 +23,91 @@ module Querious
         "yourselves",
       }
 
+      # Compact zero-allocation byte-slice lookup table for stop words.
+      private class StopwordTable
+        getter max_len : Int32
+
+        @entries : Array(Bytes)
+        @hashes : Array(UInt64)
+        @buckets : Array(Int32)
+        @mask : Int32
+
+        def initialize(words : Set(String))
+          @entries = Array(Bytes).new(words.size)
+          @hashes = Array(UInt64).new(words.size)
+          max_l = 0
+          words.each do |w|
+            b = w.to_slice
+            @entries << b
+            @hashes << StopwordTable.hash_bytes(b.to_unsafe, b.size)
+            max_l = b.size if b.size > max_l
+          end
+          @max_len = max_l
+
+          cap = 16
+          while cap < words.size * 3
+            cap <<= 1
+          end
+          @buckets = Array(Int32).new(cap, 0)
+          @mask = cap - 1
+          bptr = @buckets.to_unsafe
+          hptr = @hashes.to_unsafe
+          i = 0
+          n = @entries.size
+          while i < n
+            slot = (hptr[i] & @mask.to_u64).to_i32
+            while bptr[slot] != 0
+              slot = (slot + 1) & @mask
+            end
+            bptr[slot] = i + 1
+            i += 1
+          end
+        end
+
+        @[AlwaysInline]
+        def includes_bytes?(ptr : Pointer(UInt8), len : Int32) : Bool
+          return false if len == 0 || len > @max_len
+          h = StopwordTable.hash_bytes(ptr, len)
+          bptr = @buckets.to_unsafe
+          hptr = @hashes.to_unsafe
+          eptr = @entries.to_unsafe
+          mask = @mask
+          slot = (h & mask.to_u64).to_i32
+          loop do
+            entry = bptr[slot]
+            return false if entry == 0
+            idx = entry - 1
+            if hptr[idx] == h
+              eb = eptr[idx]
+              return true if eb.size == len && eb.to_unsafe.memcmp(ptr, len) == 0
+            end
+            slot = (slot + 1) & mask
+          end
+        end
+
+        @[AlwaysInline]
+        def self.hash_bytes(ptr : Pointer(UInt8), len : Int32) : UInt64
+          h = 0xcbf29ce484222325_u64 ^ len.to_u64
+          i = 0
+          while i < len
+            h = (h ^ ptr[i].to_u64) &* 0x100000001b3_u64
+            i += 1
+          end
+          h ^= h >> 33
+          h &*= 0xff51afd7ed558ccd_u64
+          h ^= h >> 33
+          h
+        end
+      end
+
+      DEFAULT_STOPWORD_TABLE = StopwordTable.new(DEFAULT_STOPWORDS)
+
       getter? remove_stopwords : Bool
       getter? stem : Bool
       getter stopwords : Set(String)
       getter min_token_length : Int32
+
+      @sw_table : StopwordTable
 
       def initialize(
         @remove_stopwords : Bool = true,
@@ -34,16 +115,153 @@ module Querious
         @stopwords : Set(String) = DEFAULT_STOPWORDS,
         @min_token_length : Int32 = 1,
       )
+        @sw_table = @stopwords.same?(DEFAULT_STOPWORDS) ? DEFAULT_STOPWORD_TABLE : StopwordTable.new(@stopwords)
+      end
+
+      # Scans raw lowercased ASCII alphanumeric tokens without stop-word removal
+      # or stemming, yielding `(raw_bytes, original_pos)`. Used by `InvertedIndex`
+      # raw-token cache to skip repeated stop-word & stemming work.
+      protected def each_raw_ascii_token_bytes(text : String, & : Bytes, Int32 ->) : Nil
+        src = text.to_unsafe
+        slen = text.bytesize
+        stack_buf = uninitialized UInt8[256]
+        heap_buf : Bytes? = nil
+        buf_ptr = stack_buf.to_unsafe
+        buf_cap = 256
+
+        pos = 0
+        i = 0
+        while i < slen
+          unless ascii_alnum?(src[i])
+            i += 1
+            next
+          end
+
+          tlen = 0
+          while i < slen
+            ch = src[i]
+            if ch >= 0x61_u8 && ch <= 0x7A_u8
+              lower = ch
+            elsif ch >= 0x41_u8 && ch <= 0x5A_u8
+              lower = ch | 0x20_u8
+            elsif ch >= 0x30_u8 && ch <= 0x39_u8
+              lower = ch
+            else
+              break
+            end
+
+            if tlen >= buf_cap
+              new_cap = buf_cap * 2
+              nb = Bytes.new(new_cap)
+              nb.to_unsafe.copy_from(buf_ptr, tlen)
+              heap_buf = nb
+              buf_ptr = nb.to_unsafe
+              buf_cap = new_cap
+            end
+            buf_ptr[tlen] = lower
+            tlen += 1
+            i += 1
+          end
+
+          yield Slice.new(buf_ptr, tlen), pos
+          pos += 1
+        end
+      end
+
+      @[AlwaysInline]
+      protected def stopword_bytes?(ptr : Pointer(UInt8), len : Int32) : Bool
+        @remove_stopwords && @sw_table.includes_bytes?(ptr, len)
+      end
+
+      # Zero-allocation single-pass analyzer yielding `(term_bytes, original_pos)`
+      # where `term_bytes` is a temporary slice valid for the duration of the block.
+      # Uses a fast byte-scanning ASCII path and falls back to full Unicode handling
+      # when non-ASCII bytes are encountered.
+      def each_analyzed_term_bytes(text : String, & : Bytes, Int32 ->) : Nil
+        if text.ascii_only?
+          each_analyzed_ascii_bytes(text) { |b, pos| yield b, pos }
+        else
+          each_raw_token_unicode(text) do |raw, pos|
+            next if raw.size < @min_token_length
+            next if @remove_stopwords && @stopwords.includes?(raw)
+            term = @stem ? stem_word(raw) : raw
+            yield term.to_slice, pos unless term.empty?
+          end
+        end
+      end
+
+      # Zero-allocation ASCII fast path: scans `text.to_slice` in a single pass,
+      # lowercasing into a stack buffer, filtering stop words without allocating,
+      # and stemming in-place.
+      @[AlwaysInline]
+      private def each_analyzed_ascii_bytes(text : String, & : Bytes, Int32 ->) : Nil
+        src = text.to_unsafe
+        slen = text.bytesize
+        stack_buf = uninitialized UInt8[256]
+        heap_buf : Bytes? = nil
+        buf_ptr = stack_buf.to_unsafe
+        buf_cap = 256
+
+        pos = 0
+        i = 0
+        min_len = @min_token_length
+        rem_sw = @remove_stopwords
+        do_stem = @stem
+        sw = @sw_table
+
+        while i < slen
+          # Skip non-alphanumeric bytes
+          b = src[i]
+          unless ascii_alnum?(b)
+            i += 1
+            next
+          end
+
+          # Scan alphanumeric token while lowercasing directly into buffer
+          tlen = 0
+          while i < slen
+            ch = src[i]
+            if ch >= 0x61_u8 && ch <= 0x7A_u8 # 'a'..'z'
+              lower = ch
+            elsif ch >= 0x41_u8 && ch <= 0x5A_u8 # 'A'..'Z'
+              lower = ch | 0x20_u8
+            elsif ch >= 0x30_u8 && ch <= 0x39_u8 # '0'..'9'
+              lower = ch
+            else
+              break
+            end
+
+            if tlen >= buf_cap
+              new_cap = buf_cap * 2
+              nb = Bytes.new(new_cap)
+              nb.to_unsafe.copy_from(buf_ptr, tlen)
+              heap_buf = nb
+              buf_ptr = nb.to_unsafe
+              buf_cap = new_cap
+            end
+            buf_ptr[tlen] = lower
+            tlen += 1
+            i += 1
+          end
+
+          tok_pos = pos
+          pos += 1
+
+          next if tlen < min_len
+          next if rem_sw && sw.includes_bytes?(buf_ptr, tlen)
+
+          final_len = do_stem ? stem_bytes_in_place(buf_ptr, tlen) : tlen
+          if final_len > 0
+            yield Slice.new(buf_ptr, final_len), tok_pos
+          end
+        end
       end
 
       # Analyzes `text` and returns the sequence of normalized terms.
       def tokenize(text : String) : Array(String)
         tokens = [] of String
-        each_raw_token(text) do |raw, _pos|
-          next if raw.size < @min_token_length
-          next if @remove_stopwords && @stopwords.includes?(raw)
-          term = @stem ? stem_word(raw) : raw
-          tokens << term unless term.empty?
+        each_analyzed_term_bytes(text) do |term_bytes, _pos|
+          tokens << String.new(term_bytes)
         end
         tokens
       end
@@ -53,11 +271,8 @@ module Querious
       # words for accurate positional phrase matching).
       def tokenize_with_positions(text : String) : Array({String, Int32})
         tokens = [] of {String, Int32}
-        each_raw_token(text) do |raw, pos|
-          next if raw.size < @min_token_length
-          next if @remove_stopwords && @stopwords.includes?(raw)
-          term = @stem ? stem_word(raw) : raw
-          tokens << {term, pos} unless term.empty?
+        each_analyzed_term_bytes(text) do |term_bytes, pos|
+          tokens << {String.new(term_bytes), pos}
         end
         tokens
       end
@@ -66,8 +281,37 @@ module Querious
       # stemming or stop-word removal (used for prefix queries).
       def normalize_prefixes(text : String) : Array(String)
         prefixes = [] of String
-        each_raw_token(text) do |raw, _pos|
-          prefixes << raw unless raw.empty?
+        if text.ascii_only?
+          src = text.to_unsafe
+          slen = text.bytesize
+          stack_buf = uninitialized UInt8[256]
+          i = 0
+          while i < slen
+            unless ascii_alnum?(src[i])
+              i += 1
+              next
+            end
+            start = i
+            while i < slen && ascii_alnum?(src[i])
+              i += 1
+            end
+            tlen = i - start
+            if tlen <= 256
+              j = 0
+              while j < tlen
+                c = src[start + j]
+                stack_buf[j] = (c >= 0x41_u8 && c <= 0x5A_u8) ? (c | 0x20_u8) : c
+                j += 1
+              end
+              prefixes << String.new(Slice.new(stack_buf.to_unsafe, tlen))
+            else
+              prefixes << text.byte_slice(start, tlen).downcase
+            end
+          end
+        else
+          each_raw_token_unicode(text) do |raw, _pos|
+            prefixes << raw unless raw.empty?
+          end
         end
         prefixes
       end
@@ -75,18 +319,199 @@ module Querious
       # Lightweight Porter-inspired English suffix stemmer.
       def stem_word(word : String) : String
         return word if word.size <= 2
+        if word.ascii_only?
+          len = word.bytesize
+          if len <= 256
+            buf = uninitialized UInt8[256]
+            buf.to_unsafe.copy_from(word.to_unsafe, len)
+            new_len = stem_bytes_in_place(buf.to_unsafe, len)
+            if new_len == len && buf.to_unsafe.memcmp(word.to_unsafe, len) == 0
+              return word
+            end
+            return String.new(Slice.new(buf.to_unsafe, new_len))
+          else
+            heap_buf = Bytes.new(len)
+            heap_buf.to_unsafe.copy_from(word.to_unsafe, len)
+            new_len = stem_bytes_in_place(heap_buf.to_unsafe, len)
+            return String.new(heap_buf[0, new_len])
+          end
+        end
 
+        stem_word_unicode(word)
+      end
+
+      @[AlwaysInline]
+      private def ascii_alnum?(b : UInt8) : Bool
+        (b >= 0x61_u8 && b <= 0x7A_u8) ||
+          (b >= 0x41_u8 && b <= 0x5A_u8) ||
+          (b >= 0x30_u8 && b <= 0x39_u8)
+      end
+
+      @[AlwaysInline]
+      private def ends_with2?(buf : Pointer(UInt8), len : Int32, c0 : UInt8, c1 : UInt8) : Bool
+        len >= 2 && buf[len - 2] == c0 && buf[len - 1] == c1
+      end
+
+      @[AlwaysInline]
+      private def ends_with3?(buf : Pointer(UInt8), len : Int32, c0 : UInt8, c1 : UInt8, c2 : UInt8) : Bool
+        len >= 3 && buf[len - 3] == c0 && buf[len - 2] == c1 && buf[len - 1] == c2
+      end
+
+      @[AlwaysInline]
+      private def ends_with4?(buf : Pointer(UInt8), len : Int32, c0 : UInt8, c1 : UInt8, c2 : UInt8, c3 : UInt8) : Bool
+        len >= 4 && buf[len - 4] == c0 && buf[len - 3] == c1 && buf[len - 2] == c2 && buf[len - 1] == c3
+      end
+
+      @[AlwaysInline]
+      private def contains_vowel_bytes?(buf : Pointer(UInt8), len : Int32) : Bool
+        i = 0
+        while i < len
+          b = buf[i]
+          return true if b == 0x61_u8 || b == 0x65_u8 || b == 0x69_u8 || b == 0x6F_u8 || b == 0x75_u8
+          return true if b == 0x79_u8 && i > 0
+          i += 1
+        end
+        false
+      end
+
+      @[AlwaysInline]
+      private def ascii_consonant?(b : UInt8) : Bool
+        b >= 0x61_u8 && b <= 0x7A_u8 &&
+          b != 0x61_u8 && b != 0x65_u8 && b != 0x69_u8 && b != 0x6F_u8 && b != 0x75_u8
+      end
+
+      @[AlwaysInline]
+      private def reduce_double_consonant_bytes(buf : Pointer(UInt8), len : Int32) : Int32
+        return len if len < 4
+        last = buf[len - 1]
+        if last == buf[len - 2] && ascii_consonant?(last) && last != 0x6C_u8 && last != 0x73_u8 && last != 0x7A_u8
+          len - 1
+        else
+          len
+        end
+      end
+
+      # Zero-allocation in-place ASCII stemmer matching `stem_word_unicode` bit-for-bit.
+      protected def stem_bytes_in_place(buf : Pointer(UInt8), len : Int32) : Int32
+        return len if len <= 2
+
+        # Step 1a: Plurals
+        if buf[len - 1] == 0x73_u8 # 's'
+          if len > 4 && ends_with4?(buf, len, 0x73_u8, 0x73_u8, 0x65_u8, 0x73_u8) # "sses"
+            len -= 2
+          elsif len > 3 && ends_with3?(buf, len, 0x69_u8, 0x65_u8, 0x73_u8) # "ies"
+            len -= 2
+          elsif len > 4 && buf[len - 2] == 0x65_u8 && (
+                  buf[len - 3] == 0x78_u8 || # "xes"
+                  buf[len - 3] == 0x7A_u8 || # "zes"
+                  (buf[len - 3] == 0x68_u8 && (buf[len - 4] == 0x63_u8 || buf[len - 4] == 0x73_u8)) # "ches"/"shes"
+                )
+            len -= 2
+          elsif len > 3
+            prev = buf[len - 2]
+            if prev != 0x73_u8 && prev != 0x75_u8 && prev != 0x69_u8 # !ss, !us, !is
+              len -= 1
+            end
+          end
+        end
+
+        # Step 1b: Past tense / progressive (-eed, -ed, -ing)
+        last = buf[len - 1]
+        if last == 0x64_u8 # 'd'
+          if ends_with3?(buf, len, 0x65_u8, 0x65_u8, 0x64_u8) # "eed"
+            base_len = len - 3
+            len -= 1 if base_len >= 2 && contains_vowel_bytes?(buf, base_len)
+          elsif ends_with2?(buf, len, 0x65_u8, 0x64_u8) # "ed"
+            base_len = len - 2
+            if base_len >= 2 && contains_vowel_bytes?(buf, base_len)
+              len = reduce_double_consonant_bytes(buf, base_len)
+            end
+          end
+        elsif last == 0x67_u8 && ends_with3?(buf, len, 0x69_u8, 0x6E_u8, 0x67_u8) # "ing"
+          base_len = len - 3
+          if base_len >= 2 && contains_vowel_bytes?(buf, base_len)
+            len = reduce_double_consonant_bytes(buf, base_len)
+          end
+        end
+
+        # Step 2: Common derivational suffixes (dispatched on trailing byte)
+        if len >= 6
+          case buf[len - 1]
+          when 0x6C_u8 # 'l' -> "ational"
+            if len >= 10 &&
+               buf[len - 7] == 0x61_u8 && buf[len - 6] == 0x74_u8 && buf[len - 5] == 0x69_u8 &&
+               buf[len - 4] == 0x6F_u8 && buf[len - 3] == 0x6E_u8 && buf[len - 2] == 0x61_u8
+              len -= 5 if contains_vowel_bytes?(buf, len - 7)
+            end
+          when 0x6E_u8 # 'n' -> "ization" | "ation"
+            if len >= 10 &&
+               buf[len - 7] == 0x69_u8 && buf[len - 6] == 0x7A_u8 && buf[len - 5] == 0x61_u8 &&
+               buf[len - 4] == 0x74_u8 && buf[len - 3] == 0x69_u8 && buf[len - 2] == 0x6F_u8
+              len -= 5 if contains_vowel_bytes?(buf, len - 7)
+            elsif len >= 8 &&
+                  buf[len - 5] == 0x61_u8 && buf[len - 4] == 0x74_u8 && buf[len - 3] == 0x69_u8 &&
+                  buf[len - 2] == 0x6F_u8
+              len -= 3 if contains_vowel_bytes?(buf, len - 5)
+            end
+          when 0x73_u8 # 's' -> "fulness" | "ousness" | "iveness" | "ness"
+            if len >= 7 && ends_with4?(buf, len, 0x6E_u8, 0x65_u8, 0x73_u8, 0x73_u8) # "ness"
+              if len >= 10 && buf[len - 7] == 0x66_u8 && buf[len - 6] == 0x75_u8 && buf[len - 5] == 0x6C_u8 # "fulness"
+                len -= 4 if contains_vowel_bytes?(buf, len - 7)
+              elsif len >= 10 && buf[len - 7] == 0x6F_u8 && buf[len - 6] == 0x75_u8 && buf[len - 5] == 0x73_u8 # "ousness"
+                len -= 4 if contains_vowel_bytes?(buf, len - 7)
+              elsif len >= 10 && buf[len - 7] == 0x69_u8 && buf[len - 6] == 0x76_u8 && buf[len - 5] == 0x65_u8 # "iveness"
+                len -= 5 if contains_vowel_bytes?(buf, len - 7)
+              else
+                len -= 4 if contains_vowel_bytes?(buf, len - 4)
+              end
+            end
+          when 0x74_u8 # 't' -> "ment"
+            if len >= 8 && ends_with4?(buf, len, 0x6D_u8, 0x65_u8, 0x6E_u8, 0x74_u8)
+              len -= 4 if contains_vowel_bytes?(buf, len - 4)
+            end
+          when 0x65_u8 # 'e' -> "able" | "ible"
+            if len >= 8 && buf[len - 3] == 0x62_u8 && buf[len - 2] == 0x6C_u8 &&
+               (buf[len - 4] == 0x61_u8 || buf[len - 4] == 0x69_u8)
+              len -= 4 if contains_vowel_bytes?(buf, len - 4)
+            end
+          when 0x79_u8 # 'y' -> "ally" | "ly"
+            if len >= 7 && ends_with4?(buf, len, 0x61_u8, 0x6C_u8, 0x6C_u8, 0x79_u8)
+              len -= 4 if contains_vowel_bytes?(buf, len - 4)
+            elsif buf[len - 2] == 0x6C_u8
+              len -= 2 if contains_vowel_bytes?(buf, len - 2)
+            end
+          end
+        end
+
+        # Step 3: Trailing 'y' -> 'i'
+        if len >= 4 && buf[len - 1] == 0x79_u8 # 'y'
+          if contains_vowel_bytes?(buf, len - 1)
+            buf[len - 1] = 0x69_u8 # 'i'
+          end
+        end
+
+        # Step 4: Trailing silent 'e'
+        if len >= 5 && buf[len - 1] == 0x65_u8 && buf[len - 2] != 0x65_u8
+          if contains_vowel_bytes?(buf, len - 1)
+            len -= 1
+          end
+        end
+
+        len
+      end
+
+      private def stem_word_unicode(word : String) : String
         w = word
 
         # Step 1a: Plurals
         if w.ends_with?("sses") && w.size > 4
           w = w[0...-2]
         elsif w.ends_with?("ies") && w.size > 3
-          w = w[0...-2] # "queries" -> "queri", "entries" -> "entri"
+          w = w[0...-2]
         elsif (w.ends_with?("xes") || w.ends_with?("ches") || w.ends_with?("shes") || w.ends_with?("zes")) && w.size > 4
-          w = w[0...-2] # "indexes" -> "index", "searches" -> "search", "batches" -> "batch"
+          w = w[0...-2]
         elsif w.ends_with?('s') && w.size > 3 && !w.ends_with?("ss") && !w.ends_with?("us") && !w.ends_with?("is")
-          w = w[0...-1] # "databases" -> "database", "streams" -> "stream", "runs" -> "run"
+          w = w[0...-1]
         end
 
         # Step 1b: Past tense / progressive (-eed, -ed, -ing)
@@ -108,13 +533,13 @@ module Querious
         # Step 2: Common derivational suffixes
         w = strip_derivational_suffix(w)
 
-        # Step 3: Trailing 'y' -> 'i' (so "query" matches "queries" -> "queri")
+        # Step 3: Trailing 'y' -> 'i'
         if w.ends_with?('y') && w.size >= 4
           base = w[0...-1]
           w = "#{base}i" if contains_vowel?(base)
         end
 
-        # Step 4: Trailing silent 'e' (so "database" and "databases" both -> "databas")
+        # Step 4: Trailing silent 'e'
         if w.ends_with?('e') && w.size >= 5 && !w.ends_with?("ee")
           base = w[0...-1]
           w = base if contains_vowel?(base)
@@ -123,7 +548,7 @@ module Querious
         w
       end
 
-      private def each_raw_token(text : String, & : String, Int32 ->) : Nil
+      private def each_raw_token_unicode(text : String, & : String, Int32 ->) : Nil
         downcased = text.downcase
         pos = 0
         buf = String::Builder.new

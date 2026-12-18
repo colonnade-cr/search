@@ -66,13 +66,18 @@ module Querious
       getter? has_positions : Bool
       getter terms : Array(String)
 
-      @postings : Array(Array(SegmentPosting))
+      # Flat cache-contiguous posting storage (zero per-posting Array allocations).
+      @term_posting_starts : Array(Int32)
+      @posting_doc_ids : Array(Int64)
+      @posting_tfs : Array(Int32)
+      @posting_pos_starts : Array(Int32)
+      @posting_positions : Array(Int32)
       @doc_ids : Array(Int64)
       @doc_lengths : Array(Int32)
 
       def initialize(
         @terms : Array(String),
-        @postings : Array(Array(SegmentPosting)),
+        postings : Array(Array(SegmentPosting)),
         @doc_ids : Array(Int64),
         @doc_lengths : Array(Int32),
         @total_doc_length : Int64,
@@ -82,6 +87,85 @@ module Querious
         @has_positions : Bool = true,
       )
         @doc_count = @doc_ids.size.to_i64
+
+        total_postings = 0
+        total_positions = 0
+        postings.each do |plist|
+          total_postings += plist.size
+          if @has_positions
+            plist.each { |p| total_positions += p.positions.size }
+          end
+        end
+
+        @term_posting_starts = Array(Int32).new(@terms.size + 1)
+        @posting_doc_ids = Array(Int64).new(total_postings)
+        @posting_tfs = Array(Int32).new(total_postings)
+        @posting_pos_starts = @has_positions ? Array(Int32).new(total_postings + 1) : [] of Int32
+        @posting_positions = @has_positions ? Array(Int32).new(total_positions) : [] of Int32
+
+        postings.each do |plist|
+          @term_posting_starts << @posting_doc_ids.size
+          plist.each do |p|
+            @posting_doc_ids << p.doc_id
+            @posting_tfs << p.tf
+            if @has_positions
+              @posting_pos_starts << @posting_positions.size
+              p.positions.each { |pos| @posting_positions << pos }
+            end
+          end
+        end
+        @term_posting_starts << @posting_doc_ids.size
+        @posting_pos_starts << @posting_positions.size if @has_positions
+      end
+
+      protected def initialize(
+        @terms : Array(String),
+        @term_posting_starts : Array(Int32),
+        @posting_doc_ids : Array(Int64),
+        @posting_tfs : Array(Int32),
+        @posting_pos_starts : Array(Int32),
+        @posting_positions : Array(Int32),
+        @doc_ids : Array(Int64),
+        @doc_lengths : Array(Int32),
+        @total_doc_length : Int64,
+        @analyzer : Analyzer,
+        @k1 : Float64,
+        @b : Float64,
+        @has_positions : Bool,
+      )
+        @doc_count = @doc_ids.size.to_i64
+      end
+
+      protected def self.from_flat(
+        terms : Array(String),
+        term_posting_starts : Array(Int32),
+        posting_doc_ids : Array(Int64),
+        posting_tfs : Array(Int32),
+        posting_pos_starts : Array(Int32),
+        posting_positions : Array(Int32),
+        doc_ids : Array(Int64),
+        doc_lengths : Array(Int32),
+        total_doc_length : Int64,
+        analyzer : Analyzer = Analyzer.new,
+        k1 : Float64 = 1.2,
+        b : Float64 = 0.75,
+        has_positions : Bool = true,
+      ) : InvertedIndexSegment
+        new(
+          terms,
+          term_posting_starts,
+          posting_doc_ids,
+          posting_tfs,
+          posting_pos_starts,
+          posting_positions,
+          doc_ids,
+          doc_lengths,
+          total_doc_length,
+          analyzer,
+          k1,
+          b,
+          has_positions,
+        )
       end
 
       # Builds an immutable `InvertedIndexSegment` from an enumerable of `{doc_id, text}` pairs.
@@ -187,22 +271,47 @@ module Querious
         @doc_lengths[idx]
       end
 
-      # Binary-searches the sorted term dictionary for an already-analyzed `term`.
-      def lookup_term(term : String) : Array(SegmentPosting)?
+      # Binary-searches the sorted term dictionary returning the term index or `nil`.
+      @[AlwaysInline]
+      private def lookup_term_index(term : String) : Int32?
         idx = @terms.bsearch_index { |t| t >= term }
         return nil unless idx && @terms[idx] == term
-        @postings[idx]
+        idx
+      end
+
+      # Binary-searches the sorted term dictionary for an already-analyzed `term`.
+      def lookup_term(term : String) : Array(SegmentPosting)?
+        ti = lookup_term_index(term)
+        return nil unless ti
+        s = @term_posting_starts[ti]
+        e = @term_posting_starts[ti + 1]
+        out = Array(SegmentPosting).new(e - s)
+        i = s
+        while i < e
+          pos_arr = if @has_positions
+                      ps = @posting_pos_starts[i]
+                      pe = @posting_pos_starts[i + 1]
+                      Array(Int32).new(pe - ps) { |k| @posting_positions[ps + k] }
+                    else
+                      [] of Int32
+                    end
+          out << SegmentPosting.new(@posting_doc_ids[i], @posting_tfs[i], pos_arr)
+          i += 1
+        end
+        out
       end
 
       def contains_term?(term : String) : Bool
-        !lookup_term(term).nil?
+        !lookup_term_index(term).nil?
       end
 
       # Returns the sorted list of matching `doc_id`s for an already-analyzed `term`.
       def doc_ids_for(term : String) : Array(Int64)
-        plist = lookup_term(term)
-        return [] of Int64 unless plist
-        plist.map(&.doc_id)
+        ti = lookup_term_index(term)
+        return [] of Int64 unless ti
+        s = @term_posting_starts[ti]
+        e = @term_posting_starts[ti + 1]
+        Array(Int64).new(e - s) { |k| @posting_doc_ids[s + k] }
       end
 
       # Fast file/segment skip check for query predicates (`fts_match` / `fts_match_any`).
@@ -223,18 +332,24 @@ module Querious
         return [] of Int64 if q_terms.empty? || @doc_count == 0
 
         if match_all
-          lists = Array(Array(SegmentPosting)).new(q_terms.size)
+          term_indices = Array(Int32).new(q_terms.size)
           q_terms.each do |t|
-            plist = lookup_term(t)
-            return [] of Int64 unless plist
-            lists << plist
+            ti = lookup_term_index(t)
+            return [] of Int64 unless ti
+            term_indices << ti
           end
-          intersect_sorted_postings(lists)
+          intersect_term_indices(term_indices)
         else
           seen = Set(Int64).new
           q_terms.each do |t|
-            if plist = lookup_term(t)
-              plist.each { |p| seen << p.doc_id }
+            if ti = lookup_term_index(t)
+              s = @term_posting_starts[ti]
+              e = @term_posting_starts[ti + 1]
+              i = s
+              while i < e
+                seen << @posting_doc_ids[i]
+                i += 1
+              end
             end
           end
           seen.to_a.sort!
@@ -275,42 +390,63 @@ module Querious
         end
 
         first_pos = phrase_tokens[0][1]
-        lists = Array(Array(SegmentPosting)).new(phrase_tokens.size)
+        term_indices = Array(Int32).new(phrase_tokens.size)
         rel_offsets = Array(Int32).new(phrase_tokens.size)
 
         phrase_tokens.each do |term, pos|
-          plist = lookup_term(term)
-          return [] of {Int64, Float64} unless plist
-          lists << plist
+          ti = lookup_term_index(term)
+          return [] of {Int64, Float64} unless ti
+          term_indices << ti
           rel_offsets << (pos - first_pos)
         end
 
-        cand_ids = intersect_sorted_postings(lists)
+        cand_ids = intersect_term_indices(term_indices)
         return [] of {Int64, Float64} if cand_ids.empty?
 
         unique_terms = phrase_tokens.map(&.[0]).uniq
+        unique_tids = unique_terms.map { |t| lookup_term_index(t).not_nil! }
         n = corpus_stats ? corpus_stats.doc_count : @doc_count
         avgdl = corpus_stats ? corpus_stats.avgdl : avg_doc_length
+        idfs = Array(Float64).new(unique_tids.size) do |i|
+          ti = unique_tids[i]
+          df = corpus_stats ? (corpus_stats.df[unique_terms[i]]? || (@term_posting_starts[ti + 1] - @term_posting_starts[ti]).to_i64) : (@term_posting_starts[ti + 1] - @term_posting_starts[ti]).to_i64
+          compute_idf(n, df)
+        end
         scored = [] of {Int64, Float64}
 
+        ti0 = term_indices[0]
+        s0 = @term_posting_starts[ti0]
+        e0 = @term_posting_starts[ti0 + 1]
+
         cand_ids.each do |doc_id|
-          p0 = find_posting(lists[0], doc_id)
-          next unless p0
-          matched = p0.positions.any? do |start_pos|
+          p0 = find_posting_index(s0, e0, doc_id)
+          next if p0 < 0
+          ps0 = @posting_pos_starts[p0]
+          pe0 = @posting_pos_starts[p0 + 1]
+
+          matched = false
+          k0 = ps0
+          while k0 < pe0
+            start_pos = @posting_positions[k0]
             ok = true
             i = 1
-            while i < lists.size
-              pi = find_posting(lists[i], doc_id)
-              unless pi && has_position?(pi.positions, start_pos + rel_offsets[i])
+            while i < term_indices.size
+              tii = term_indices[i]
+              pi = find_posting_index(@term_posting_starts[tii], @term_posting_starts[tii + 1], doc_id)
+              if pi < 0 || !has_position_in_range?(@posting_pos_starts[pi], @posting_pos_starts[pi + 1], start_pos + rel_offsets[i])
                 ok = false
                 break
               end
               i += 1
             end
-            ok
+            if ok
+              matched = true
+              break
+            end
+            k0 += 1
           end
           next unless matched
-          scored << {doc_id, bm25_doc_score(doc_id, unique_terms, n, avgdl, corpus_stats)}
+          scored << {doc_id, bm25_doc_score_indexed(doc_id, unique_tids, idfs, avgdl)}
         end
 
         rank_and_limit(scored, limit)
@@ -346,91 +482,160 @@ module Querious
       # cross-segment score normalization.
       def corpus_stats : CorpusStats
         df_map = Hash(String, Int64).new(initial_capacity: @terms.size)
+        starts = @term_posting_starts.to_unsafe
         @terms.each_with_index do |t, i|
-          df_map[t] = @postings[i].size.to_i64
+          df_map[t] = (starts[i + 1] - starts[i]).to_i64
         end
         CorpusStats.new(@doc_count, avg_doc_length, df_map)
       end
 
       # Deterministic binary serialization with trailing IEEE CRC32 checksum.
       def write_to(io : IO) : Nil
-        buf = IO::Memory.new
-        buf.write(MAGIC)
-        buf.write_bytes(VERSION, IO::ByteFormat::LittleEndian)
-        flags = @has_positions ? FLAG_POSITIONS : 0_u16
-        buf.write_bytes(flags, IO::ByteFormat::LittleEndian)
+        io.write(to_bytes)
+      end
 
-        buf.write_bytes(@doc_count, IO::ByteFormat::LittleEndian)
-        buf.write_bytes(@total_doc_length, IO::ByteFormat::LittleEndian)
-        buf.write_bytes(@k1, IO::ByteFormat::LittleEndian)
-        buf.write_bytes(@b, IO::ByteFormat::LittleEndian)
+      # Direct pointer-buffered serialization (zero IO::Memory copy, fast inline varint).
+      def to_bytes : Bytes
+        est = 64 + @doc_ids.size * 4 + @terms.size * 12 + @posting_doc_ids.size * 5 + @posting_positions.size * 2
+        cap = Math.max(256, est)
+        buf = Pointer(UInt8).malloc(cap)
+        pos = 0
+
+        # Header
+        buf.copy_from(MAGIC.to_unsafe, 4); pos += 4
+        pos = write_le16(buf, pos, VERSION)
+        flags = @has_positions ? FLAG_POSITIONS : 0_u16
+        pos = write_le16(buf, pos, flags)
+        pos = write_le64(buf, pos, @doc_count.unsafe_as(UInt64))
+        pos = write_le64(buf, pos, @total_doc_length.unsafe_as(UInt64))
+        pos = write_le64(buf, pos, @k1.unsafe_as(UInt64))
+        pos = write_le64(buf, pos, @b.unsafe_as(UInt64))
 
         aflags = 0_u8
         aflags |= ANALYZER_STOP if @analyzer.remove_stopwords?
         aflags |= ANALYZER_STEM if @analyzer.stem?
-        buf.write_byte(aflags)
-        buf.write_byte(@analyzer.min_token_length.clamp(0, 255).to_u8)
+        buf[pos] = aflags; pos += 1
+        buf[pos] = @analyzer.min_token_length.clamp(0, 255).to_u8; pos += 1
 
-        # Document table: sorted doc_ids (first absolute Int64, then delta uvarint) + doc_len uvarint
-        buf.write_bytes(@doc_ids.size.to_u32, IO::ByteFormat::LittleEndian)
-        if !@doc_ids.empty?
-          buf.write_bytes(@doc_ids[0], IO::ByteFormat::LittleEndian)
-          write_uvarint(buf, @doc_lengths[0].to_u64)
-          prev_id = @doc_ids[0]
-          (1...@doc_ids.size).each do |i|
-            did = @doc_ids[i]
-            delta = (did - prev_id).to_u64
-            write_uvarint(buf, delta)
-            write_uvarint(buf, @doc_lengths[i].to_u64)
+        # Document table
+        doc_n = @doc_ids.size
+        buf, cap = ensure_cap(buf, cap, pos + 16 + doc_n * 20)
+        pos = write_le32(buf, pos, doc_n.to_u32)
+        if doc_n > 0
+          dids = @doc_ids.to_unsafe
+          dlens = @doc_lengths.to_unsafe
+          prev_id = dids[0]
+          pos = write_le64(buf, pos, prev_id.unsafe_as(UInt64))
+          pos = write_uvarint_ptr(buf, pos, dlens[0].to_u64)
+          i = 1
+          while i < doc_n
+            did = dids[i]
+            pos = write_uvarint_ptr(buf, pos, (did - prev_id).to_u64)
+            pos = write_uvarint_ptr(buf, pos, dlens[i].to_u64)
             prev_id = did
+            i += 1
           end
         end
 
         # Sorted term dictionary + delta-compressed posting lists
-        buf.write_bytes(@terms.size.to_u32, IO::ByteFormat::LittleEndian)
-        @terms.each_with_index do |term, ti|
-          tbytes = term.to_slice
-          write_uvarint(buf, tbytes.size.to_u64)
-          buf.write(tbytes) unless tbytes.empty?
+        term_n = @terms.size
+        buf, cap = ensure_cap(buf, cap, pos + 8)
+        pos = write_le32(buf, pos, term_n.to_u32)
 
-          plist = @postings[ti]
-          write_uvarint(buf, plist.size.to_u64)
-          unless plist.empty?
-            first = plist[0]
-            buf.write_bytes(first.doc_id, IO::ByteFormat::LittleEndian)
-            write_uvarint(buf, first.tf.to_u64)
-            write_positions(buf, first.positions) if @has_positions
-            prev_did = first.doc_id
+        tstarts = @term_posting_starts.to_unsafe
+        p_dids = @posting_doc_ids.to_unsafe
+        p_tfs = @posting_tfs.to_unsafe
+        p_pstarts = @posting_pos_starts.to_unsafe
+        p_pos = @posting_positions.to_unsafe
+        has_pos = @has_positions
 
-            (1...plist.size).each do |pi|
-              p = plist[pi]
-              write_uvarint(buf, (p.doc_id - prev_did).to_u64)
-              write_uvarint(buf, p.tf.to_u64)
-              write_positions(buf, p.positions) if @has_positions
-              prev_did = p.doc_id
+        ti = 0
+        while ti < term_n
+          term = @terms.to_unsafe[ti]
+          tlen = term.bytesize
+          s = tstarts[ti]
+          e = tstarts[ti + 1]
+          pcount = e - s
+
+          # Upper-bound needed space for this term: term bytes + header + worst-case varints
+          pos_count = has_pos && pcount > 0 ? (p_pstarts[e] - p_pstarts[s]) : 0
+          needed = tlen + 32 + pcount * 24 + pos_count * 6
+          buf, cap = ensure_cap(buf, cap, pos + needed)
+
+          pos = write_uvarint_ptr(buf, pos, tlen.to_u64)
+          if tlen > 0
+            (buf + pos).copy_from(term.to_unsafe, tlen)
+            pos += tlen
+          end
+
+          pos = write_uvarint_ptr(buf, pos, pcount.to_u64)
+          if pcount > 0
+            first_did = p_dids[s]
+            pos = write_le64(buf, pos, first_did.unsafe_as(UInt64))
+            pos = write_uvarint_ptr(buf, pos, p_tfs[s].to_u64)
+            if has_pos
+              ps = p_pstarts[s]
+              pe = p_pstarts[s + 1]
+              pc = pe - ps
+              pos = write_uvarint_ptr(buf, pos, pc.to_u64)
+              prev_p = 0
+              k = ps
+              while k < pe
+                cur_p = p_pos[k]
+                pos = write_uvarint_ptr(buf, pos, (cur_p - prev_p).to_u64)
+                prev_p = cur_p
+                k += 1
+              end
+            end
+
+            prev_did = first_did
+            pi = s + 1
+            while pi < e
+              did = p_dids[pi]
+              pos = write_uvarint_ptr(buf, pos, (did - prev_did).to_u64)
+              pos = write_uvarint_ptr(buf, pos, p_tfs[pi].to_u64)
+              if has_pos
+                ps = p_pstarts[pi]
+                pe = p_pstarts[pi + 1]
+                pc = pe - ps
+                if pc == 1
+                  buf[pos] = 1_u8
+                  pos += 1
+                  pos = write_uvarint_ptr(buf, pos, p_pos[ps].to_u64)
+                else
+                  pos = write_uvarint_ptr(buf, pos, pc.to_u64)
+                  prev_p = 0
+                  k = ps
+                  while k < pe
+                    cur_p = p_pos[k]
+                    pos = write_uvarint_ptr(buf, pos, (cur_p - prev_p).to_u64)
+                    prev_p = cur_p
+                    k += 1
+                  end
+                end
+              end
+              prev_did = did
+              pi += 1
             end
           end
+
+          ti += 1
         end
 
-        body = buf.to_slice
-        crc = Digest::CRC32.checksum(body)
-        io.write(body)
-        io.write_bytes(crc, IO::ByteFormat::LittleEndian)
-      end
-
-      def to_bytes : Bytes
-        io = IO::Memory.new
-        write_to(io)
-        io.to_slice
+        buf, cap = ensure_cap(buf, cap, pos + 4)
+        crc = Digest::CRC32.checksum(Slice.new(buf, pos))
+        pos = write_le32(buf, pos, crc)
+        Slice.new(buf, pos)
       end
 
       def self.from_bytes(bytes : Bytes) : InvertedIndexSegment
         raise Error.new("InvertedIndexSegment data too short (#{bytes.size} bytes)") if bytes.size < 8
-        body = bytes[0, bytes.size - 4]
-        stored_crc = IO::ByteFormat::LittleEndian.decode(UInt32, bytes[bytes.size - 4, 4])
-        actual_crc = Digest::CRC32.checksum(body)
+        body_len = bytes.size - 4
+        ptr = bytes.to_unsafe
+        stored_crc = read_le32(ptr, body_len)
+        actual_crc = Digest::CRC32.checksum(Slice.new(ptr, body_len))
         raise Error.new("InvertedIndexSegment CRC32 mismatch") unless stored_crc == actual_crc
-        read_body(IO::Memory.new(body, writable: false))
+        parse_body_ptr(ptr, body_len)
       end
 
       def self.read_from(io : IO) : InvertedIndexSegment
@@ -438,80 +643,144 @@ module Querious
         from_bytes(raw)
       end
 
-      private def self.read_body(io : IO) : InvertedIndexSegment
-        magic = Bytes.new(4)
-        io.read_fully(magic)
-        raise Error.new("Invalid InvertedIndexSegment magic header") unless magic == MAGIC
+      private def self.parse_body_ptr(ptr : Pointer(UInt8), len : Int32) : InvertedIndexSegment
+        raise Error.new("InvertedIndexSegment header truncated") if len < 42
+        unless ptr[0] == 81_u8 && ptr[1] == 70_u8 && ptr[2] == 84_u8 && ptr[3] == 83_u8
+          raise Error.new("Invalid InvertedIndexSegment magic header")
+        end
 
-        version = io.read_bytes(UInt16, IO::ByteFormat::LittleEndian)
+        pos = 4
+        version = read_le16(ptr, pos); pos += 2
         raise Error.new("Unsupported InvertedIndexSegment version #{version}") unless version == VERSION
 
-        flags = io.read_bytes(UInt16, IO::ByteFormat::LittleEndian)
+        flags = read_le16(ptr, pos); pos += 2
         has_positions = (flags & FLAG_POSITIONS) != 0_u16
 
-        _doc_count = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
-        total_doc_length = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
-        k1 = io.read_bytes(Float64, IO::ByteFormat::LittleEndian)
-        b = io.read_bytes(Float64, IO::ByteFormat::LittleEndian)
+        _doc_count = read_le64(ptr, pos).unsafe_as(Int64); pos += 8
+        total_doc_length = read_le64(ptr, pos).unsafe_as(Int64); pos += 8
+        k1 = read_le64(ptr, pos).unsafe_as(Float64); pos += 8
+        b = read_le64(ptr, pos).unsafe_as(Float64); pos += 8
 
-        aflags = io.read_byte || raise Error.new("Unexpected EOF reading analyzer flags")
-        min_tok = (io.read_byte || 1_u8).to_i32
+        raise Error.new("Unexpected EOF reading analyzer flags") if pos + 2 > len
+        aflags = ptr[pos]; pos += 1
+        min_tok = ptr[pos].to_i32; pos += 1
         analyzer = Analyzer.new(
           remove_stopwords: (aflags & ANALYZER_STOP) != 0_u8,
           stem: (aflags & ANALYZER_STEM) != 0_u8,
           min_token_length: min_tok,
         )
 
-        doc_table_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+        raise Error.new("Unexpected EOF reading document table") if pos + 4 > len
+        doc_table_count = read_le32(ptr, pos).to_i32; pos += 4
         doc_ids = Array(Int64).new(doc_table_count)
         doc_lengths = Array(Int32).new(doc_table_count)
         if doc_table_count > 0
-          first_id = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
-          first_len = read_uvarint(io).to_i32
+          raise Error.new("Unexpected EOF reading first doc_id") if pos + 8 > len
+          first_id = read_le64(ptr, pos).unsafe_as(Int64); pos += 8
+          first_len, pos = read_uvarint_ptr(ptr, pos, len)
           doc_ids << first_id
-          doc_lengths << first_len
+          doc_lengths << first_len.to_i32
           prev_id = first_id
-          (1...doc_table_count).each do
-            did = prev_id + read_uvarint(io).to_i64
-            dlen = read_uvarint(io).to_i32
+          i = 1
+          while i < doc_table_count
+            delta, pos = read_uvarint_ptr(ptr, pos, len)
+            dlen, pos = read_uvarint_ptr(ptr, pos, len)
+            did = prev_id + delta.to_i64
             doc_ids << did
-            doc_lengths << dlen
+            doc_lengths << dlen.to_i32
             prev_id = did
+            i += 1
           end
         end
 
-        term_count = io.read_bytes(UInt32, IO::ByteFormat::LittleEndian).to_i32
+        raise Error.new("Unexpected EOF reading term count") if pos + 4 > len
+        term_count = read_le32(ptr, pos).to_i32; pos += 4
         terms = Array(String).new(term_count)
-        postings = Array(Array(SegmentPosting)).new(term_count)
+        term_posting_starts = Array(Int32).new(term_count + 1)
 
-        term_count.times do
-          tlen = read_uvarint(io).to_i32
-          tbuf = Bytes.new(tlen)
-          io.read_fully(tbuf) if tlen > 0
-          terms << String.new(tbuf)
+        est_postings = Math.max(16, (len - pos) // 4)
+        posting_doc_ids = Array(Int64).new(est_postings)
+        posting_tfs = Array(Int32).new(est_postings)
+        posting_pos_starts = has_positions ? Array(Int32).new(est_postings + 1) : [] of Int32
+        posting_positions = has_positions ? Array(Int32).new(est_postings) : [] of Int32
 
-          pcount = read_uvarint(io).to_i32
-          plist = Array(SegmentPosting).new(pcount)
+        ti = 0
+        while ti < term_count
+          tlen_u, pos = read_uvarint_ptr(ptr, pos, len)
+          tlen = tlen_u.to_i32
+          raise Error.new("Unexpected EOF reading term bytes") if pos + tlen > len
+          terms << (tlen > 0 ? String.new(Slice.new(ptr + pos, tlen)) : "")
+          pos += tlen
+
+          term_posting_starts << posting_doc_ids.size
+          pcount_u, pos = read_uvarint_ptr(ptr, pos, len)
+          pcount = pcount_u.to_i32
+
           if pcount > 0
-            did = io.read_bytes(Int64, IO::ByteFormat::LittleEndian)
-            tf = read_uvarint(io).to_i32
-            pos_arr = has_positions ? read_positions(io) : [] of Int32
-            plist << SegmentPosting.new(did, tf, pos_arr)
+            raise Error.new("Unexpected EOF reading first posting doc_id") if pos + 8 > len
+            did = read_le64(ptr, pos).unsafe_as(Int64); pos += 8
+            tf_u, pos = read_uvarint_ptr(ptr, pos, len)
+            posting_doc_ids << did
+            posting_tfs << tf_u.to_i32
+            if has_positions
+              posting_pos_starts << posting_positions.size
+              pc_u, pos = read_uvarint_ptr(ptr, pos, len)
+              pc = pc_u.to_i32
+              prev_p = 0
+              k = 0
+              while k < pc
+                pdelta, pos = read_uvarint_ptr(ptr, pos, len)
+                cur_p = prev_p + pdelta.to_i32
+                posting_positions << cur_p
+                prev_p = cur_p
+                k += 1
+              end
+            end
+
             prev_did = did
-            (1...pcount).each do
-              did = prev_did + read_uvarint(io).to_i64
-              tf = read_uvarint(io).to_i32
-              pos_arr = has_positions ? read_positions(io) : [] of Int32
-              plist << SegmentPosting.new(did, tf, pos_arr)
+            pi = 1
+            while pi < pcount
+              ddelta, pos = read_uvarint_ptr(ptr, pos, len)
+              tf_u, pos = read_uvarint_ptr(ptr, pos, len)
+              did = prev_did + ddelta.to_i64
+              posting_doc_ids << did
+              posting_tfs << tf_u.to_i32
+              if has_positions
+                posting_pos_starts << posting_positions.size
+                pc_u, pos = read_uvarint_ptr(ptr, pos, len)
+                pc = pc_u.to_i32
+                if pc == 1
+                  p0, pos = read_uvarint_ptr(ptr, pos, len)
+                  posting_positions << p0.to_i32
+                else
+                  prev_p = 0
+                  k = 0
+                  while k < pc
+                    pdelta, pos = read_uvarint_ptr(ptr, pos, len)
+                    cur_p = prev_p + pdelta.to_i32
+                    posting_positions << cur_p
+                    prev_p = cur_p
+                    k += 1
+                  end
+                end
+              end
               prev_did = did
+              pi += 1
             end
           end
-          postings << plist
-        end
 
-        new(
+          ti += 1
+        end
+        term_posting_starts << posting_doc_ids.size
+        posting_pos_starts << posting_positions.size if has_positions
+
+        from_flat(
           terms,
-          postings,
+          term_posting_starts,
+          posting_doc_ids,
+          posting_tfs,
+          posting_pos_starts,
+          posting_positions,
           doc_ids,
           doc_lengths,
           total_doc_length,
@@ -522,19 +791,28 @@ module Querious
         )
       end
 
-      private def intersect_sorted_postings(lists : Array(Array(SegmentPosting))) : Array(Int64)
-        return [] of Int64 if lists.empty?
-        sorted_lists = lists.sort_by(&.size)
-        acc = sorted_lists[0].map(&.doc_id)
-        (1...sorted_lists.size).each do |li|
-          break if acc.empty?
-          other = sorted_lists[li]
-          next_acc = [] of Int64
+      private def intersect_term_indices(term_indices : Array(Int32)) : Array(Int64)
+        return [] of Int64 if term_indices.empty?
+        sorted_tids = term_indices.sort_by { |ti| @term_posting_starts[ti + 1] - @term_posting_starts[ti] }
+        ti0 = sorted_tids[0]
+        s0 = @term_posting_starts[ti0]
+        e0 = @term_posting_starts[ti0 + 1]
+        acc = Array(Int64).new(e0 - s0) { |k| @posting_doc_ids[s0 + k] }
+
+        p_dids = @posting_doc_ids.to_unsafe
+        li = 1
+        while li < sorted_tids.size && !acc.empty?
+          tii = sorted_tids[li]
+          si = @term_posting_starts[tii]
+          ei = @term_posting_starts[tii + 1]
+          next_acc = Array(Int64).new(Math.min(acc.size, ei - si))
           i = 0
-          j = 0
-          while i < acc.size && j < other.size
-            a = acc[i]
-            b = other[j].doc_id
+          j = si
+          aptr = acc.to_unsafe
+          alen = acc.size
+          while i < alen && j < ei
+            a = aptr[i]
+            b = p_dids[j]
             if a == b
               next_acc << a
               i += 1
@@ -546,14 +824,47 @@ module Querious
             end
           end
           acc = next_acc
+          li += 1
         end
         acc
       end
 
-      private def find_posting(sorted_list : Array(SegmentPosting), doc_id : Int64) : SegmentPosting?
-        idx = sorted_list.bsearch_index { |p| p.doc_id >= doc_id }
-        return nil unless idx && sorted_list[idx].doc_id == doc_id
-        sorted_list[idx]
+      @[AlwaysInline]
+      private def find_posting_index(s : Int32, e : Int32, doc_id : Int64) : Int32
+        dids = @posting_doc_ids.to_unsafe
+        lo = s
+        hi = e - 1
+        while lo <= hi
+          mid = lo + ((hi - lo) >> 1)
+          v = dids[mid]
+          if v == doc_id
+            return mid
+          elsif v < doc_id
+            lo = mid + 1
+          else
+            hi = mid - 1
+          end
+        end
+        -1
+      end
+
+      @[AlwaysInline]
+      private def has_position_in_range?(ps : Int32, pe : Int32, target : Int32) : Bool
+        pptr = @posting_positions.to_unsafe
+        lo = ps
+        hi = pe - 1
+        while lo <= hi
+          mid = lo + ((hi - lo) >> 1)
+          v = pptr[mid]
+          if v == target
+            return true
+          elsif v < target
+            lo = mid + 1
+          else
+            hi = mid - 1
+          end
+        end
+        false
       end
 
       private def search_disjunctive(
@@ -566,14 +877,19 @@ module Querious
         avgdl = corpus_stats ? corpus_stats.avgdl : avg_doc_length
 
         terms.each do |term|
-          plist = lookup_term(term)
-          next unless plist
-          df = corpus_stats ? (corpus_stats.df[term]? || plist.size.to_i64) : plist.size.to_i64
+          ti = lookup_term_index(term)
+          next unless ti
+          s = @term_posting_starts[ti]
+          e = @term_posting_starts[ti + 1]
+          df = corpus_stats ? (corpus_stats.df[term]? || (e - s).to_i64) : (e - s).to_i64
           idf = compute_idf(n, df)
-          plist.each do |p|
-            dl = doc_length(p.doc_id) || 0
-            term_score = idf * compute_tf_component(p.tf, dl, avgdl)
-            scores[p.doc_id] = (scores[p.doc_id]? || 0.0) + term_score
+          i = s
+          while i < e
+            did = @posting_doc_ids[i]
+            dl = doc_length(did) || 0
+            term_score = idf * compute_tf_component(@posting_tfs[i], dl, avgdl)
+            scores[did] = (scores[did]? || 0.0) + term_score
+            i += 1
           end
         end
 
@@ -588,41 +904,50 @@ module Querious
         limit : Int32,
         corpus_stats : CorpusStats?,
       ) : Array({Int64, Float64})
-        lists = Array(Array(SegmentPosting)).new(terms.size)
+        term_indices = Array(Int32).new(terms.size)
         terms.each do |t|
-          plist = lookup_term(t)
-          return [] of {Int64, Float64} unless plist
-          lists << plist
+          ti = lookup_term_index(t)
+          return [] of {Int64, Float64} unless ti
+          term_indices << ti
         end
 
-        cand_ids = intersect_sorted_postings(lists)
+        cand_ids = intersect_term_indices(term_indices)
         return [] of {Int64, Float64} if cand_ids.empty?
 
         n = corpus_stats ? corpus_stats.doc_count : @doc_count
         avgdl = corpus_stats ? corpus_stats.avgdl : avg_doc_length
+        idfs = Array(Float64).new(term_indices.size) do |i|
+          ti = term_indices[i]
+          df = corpus_stats ? (corpus_stats.df[terms[i]]? || (@term_posting_starts[ti + 1] - @term_posting_starts[ti]).to_i64) : (@term_posting_starts[ti + 1] - @term_posting_starts[ti]).to_i64
+          compute_idf(n, df)
+        end
         scored = Array({Int64, Float64}).new(cand_ids.size)
         cand_ids.each do |did|
-          scored << {did, bm25_doc_score(did, terms, n, avgdl, corpus_stats)}
+          scored << {did, bm25_doc_score_indexed(did, term_indices, idfs, avgdl)}
         end
         rank_and_limit(scored, limit)
       end
 
-      private def bm25_doc_score(
+      private def bm25_doc_score_indexed(
         doc_id : Int64,
-        terms : Array(String),
-        n : Int64,
+        term_indices : Array(Int32),
+        idfs : Array(Float64),
         avgdl : Float64,
-        corpus_stats : CorpusStats?,
       ) : Float64
         dl = doc_length(doc_id) || 0
+        dl_norm = avgdl > 0.0 ? (1.0 - @b + @b * (dl.to_f64 / avgdl)) : 1.0
+        k1_dl = @k1 * dl_norm
+        k1_plus_1 = @k1 + 1.0
         total = 0.0
-        terms.each do |term|
-          plist = lookup_term(term)
-          next unless plist
-          posting = find_posting(plist, doc_id)
-          next unless posting
-          df = corpus_stats ? (corpus_stats.df[term]? || plist.size.to_i64) : plist.size.to_i64
-          total += compute_idf(n, df) * compute_tf_component(posting.tf, dl, avgdl)
+        i = 0
+        while i < term_indices.size
+          ti = term_indices[i]
+          pi = find_posting_index(@term_posting_starts[ti], @term_posting_starts[ti + 1], doc_id)
+          if pi >= 0
+            tf = @posting_tfs[pi].to_f64
+            total += idfs[i] * (tf * k1_plus_1) / (tf + k1_dl)
+          end
+          i += 1
         end
         total
       end
@@ -638,12 +963,6 @@ module Querious
         (tf.to_f64 * (@k1 + 1.0)) / (tf.to_f64 + @k1 * dl_norm)
       end
 
-      @[AlwaysInline]
-      private def has_position?(sorted_positions : Array(Int32), target : Int32) : Bool
-        idx = sorted_positions.bsearch_index { |p| p >= target }
-        !idx.nil? && sorted_positions[idx] == target
-      end
-
       private def rank_and_limit(scored : Array({Int64, Float64}), limit : Int32) : Array({Int64, Float64})
         scored.sort! do |a, b|
           cmp = b[1] <=> a[1]
@@ -652,52 +971,107 @@ module Querious
         scored.size > limit ? scored[0, limit] : scored
       end
 
-      private def write_positions(io : IO, positions : Array(Int32)) : Nil
-        write_uvarint(io, positions.size.to_u64)
-        prev = 0
-        positions.each do |pos|
-          write_uvarint(io, (pos - prev).to_u64)
-          prev = pos
+      @[AlwaysInline]
+      private def ensure_cap(buf : Pointer(UInt8), cap : Int32, needed : Int32) : {Pointer(UInt8), Int32}
+        return {buf, cap} if needed <= cap
+        new_cap = cap * 2
+        while new_cap < needed
+          new_cap *= 2
         end
+        {buf.realloc(new_cap), new_cap}
       end
 
-      private def self.read_positions(io : IO) : Array(Int32)
-        count = read_uvarint(io).to_i32
-        out = Array(Int32).new(count)
-        prev = 0
-        count.times do
-          pos = prev + read_uvarint(io).to_i32
-          out << pos
-          prev = pos
-        end
-        out
+      @[AlwaysInline]
+      private def write_le16(buf : Pointer(UInt8), pos : Int32, v : UInt16) : Int32
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.encode(v, Slice.new(buf + pos, 2))
+        {% else %}
+          (buf + pos).as(Pointer(UInt16)).value = v
+        {% end %}
+        pos + 2
       end
 
-      private def write_uvarint(io : IO, v : UInt64) : Nil
+      @[AlwaysInline]
+      private def write_le32(buf : Pointer(UInt8), pos : Int32, v : UInt32) : Int32
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.encode(v, Slice.new(buf + pos, 4))
+        {% else %}
+          (buf + pos).as(Pointer(UInt32)).value = v
+        {% end %}
+        pos + 4
+      end
+
+      @[AlwaysInline]
+      private def write_le64(buf : Pointer(UInt8), pos : Int32, v : UInt64) : Int32
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.encode(v, Slice.new(buf + pos, 8))
+        {% else %}
+          (buf + pos).as(Pointer(UInt64)).value = v
+        {% end %}
+        pos + 8
+      end
+
+      @[AlwaysInline]
+      private def write_uvarint_ptr(buf : Pointer(UInt8), pos : Int32, v : UInt64) : Int32
+        if v < 0x80_u64
+          buf[pos] = v.to_u8
+          return pos + 1
+        end
         n = v
-        loop do
-          b = (n & 0x7F_u64).to_u8
+        while n >= 0x80_u64
+          buf[pos] = ((n & 0x7F_u64) | 0x80_u64).to_u8
+          pos += 1
           n >>= 7
-          if n != 0_u64
-            io.write_byte(b | 0x80_u8)
-          else
-            io.write_byte(b)
-            break
-          end
         end
+        buf[pos] = n.to_u8
+        pos + 1
       end
 
-      private def self.read_uvarint(io : IO) : UInt64
-        res = 0_u64
-        shift = 0
+      @[AlwaysInline]
+      private def self.read_le16(ptr : Pointer(UInt8), pos : Int32) : UInt16
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.decode(UInt16, Slice.new(ptr + pos, 2))
+        {% else %}
+          (ptr + pos).as(Pointer(UInt16)).value
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def self.read_le32(ptr : Pointer(UInt8), pos : Int32) : UInt32
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.decode(UInt32, Slice.new(ptr + pos, 4))
+        {% else %}
+          (ptr + pos).as(Pointer(UInt32)).value
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def self.read_le64(ptr : Pointer(UInt8), pos : Int32) : UInt64
+        {% if flag?(:big_endian) %}
+          IO::ByteFormat::LittleEndian.decode(UInt64, Slice.new(ptr + pos, 8))
+        {% else %}
+          (ptr + pos).as(Pointer(UInt64)).value
+        {% end %}
+      end
+
+      @[AlwaysInline]
+      private def self.read_uvarint_ptr(ptr : Pointer(UInt8), pos : Int32, len : Int32) : {UInt64, Int32}
+        raise Error.new("Unexpected EOF in segment varint") if pos >= len
+        b0 = ptr[pos]
+        pos += 1
+        return {b0.to_u64, pos} if b0 < 0x80_u8
+
+        res = (b0 & 0x7F_u8).to_u64
+        shift = 7
         loop do
-          b = io.read_byte || raise Error.new("Unexpected EOF in segment varint")
+          raise Error.new("Unexpected EOF in segment varint") if pos >= len
+          b = ptr[pos]
+          pos += 1
           res |= ((b & 0x7F_u8).to_u64 << shift)
-          break if (b & 0x80_u8) == 0_u8
+          return {res, pos} if b < 0x80_u8
           shift += 7
           raise Error.new("Segment varint overflow") if shift >= 64
         end
-        res
       end
     end
   end
