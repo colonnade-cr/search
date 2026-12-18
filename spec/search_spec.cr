@@ -520,4 +520,221 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
       InvertedIndexSegment.from_bytes(tampered)
     end
   end
+
+  it "persists custom stopwords in QFTS v2, stays backward-compatible with v1, fixes duplicate doc_id ghosts and Int64 delta overflow, and rejects corrupt lengths" do
+    # 1. Custom stopwords round-trip (QFTS v2)
+    custom_sw = Set{"foo", "bar", "customstop"}
+    analyzer = Analyzer.new(remove_stopwords: true, stem: false, stopwords: custom_sw)
+    seg = InvertedIndexSegment.build([
+      {1_i64, "the foo crystal engine"},
+      {2_i64, "the bar rust engine customstop"},
+    ], analyzer: analyzer)
+
+    raw = seg.to_bytes
+    restored = InvertedIndexSegment.from_bytes(raw)
+    restored.analyzer.stopwords.should eq(custom_sw)
+    # "the" is NOT a custom stopword so it MUST match; "foo" IS a custom stopword!
+    restored.doc_ids_for("the").should eq([1_i64, 2_i64])
+    restored.doc_ids_for("foo").should be_empty
+    restored.search("the foo crystal", limit: 10).map(&.[0]).should contain(1_i64)
+
+    # 2. v1 backward compatibility: construct a valid QFTS v1 payload (version=1, flags=FLAG_POSITIONS, default stopwords)
+    default_seg = InvertedIndexSegment.build([{1_i64, "crystal streaming"}], analyzer: Analyzer.new)
+    v2_bytes = default_seg.to_bytes
+    v1_body = Bytes.new(v2_bytes.size - 4)
+    v2_bytes[0, v2_bytes.size - 4].copy_to(v1_body)
+    # Patch version field at offset 4..5 from 2 -> 1 and recompute CRC32
+    v1_body[4] = 1_u8
+    v1_body[5] = 0_u8
+    v1_crc = Digest::CRC32.checksum(v1_body)
+    v1_full = Bytes.new(v1_body.size + 4)
+    v1_body.copy_to(v1_full)
+    IO::ByteFormat::LittleEndian.encode(v1_crc, v1_full[v1_body.size, 4])
+    v1_restored = InvertedIndexSegment.from_bytes(v1_full)
+    v1_restored.doc_count.should eq(1_i64)
+    v1_restored.doc_ids_for("crystal").should eq([1_i64])
+
+    # 3. Duplicate doc_id in InvertedIndexSegment.build removes old ghost postings
+    dedup_seg = InvertedIndexSegment.build([
+      {10_i64, "ghostalpha legacyterm common"},
+      {20_i64, "otherdoc common"},
+      {10_i64, "freshbeta common"},
+    ])
+    dedup_seg.doc_count.should eq(2_i64)
+    dedup_seg.doc_ids_for("ghostalpha").should be_empty
+    dedup_seg.doc_ids_for("legacyterm").should be_empty
+    dedup_seg.doc_ids_for("freshbeta").should eq([10_i64])
+    dedup_seg.doc_ids_for("common").should eq([10_i64, 20_i64])
+
+    # 4. Extreme signed Int64 doc_id range (no signed delta overflow!)
+    extreme_ids = [Int64::MIN, -5_000_000_000_000_000_000_i64, 0_i64, 5_000_000_000_000_000_000_i64, Int64::MAX]
+    extreme_seg = InvertedIndexSegment.build(extreme_ids.map { |id| {id, "crystal vector"} })
+    extreme_restored = InvertedIndexSegment.from_bytes(extreme_seg.to_bytes)
+    extreme_restored.doc_count.should eq(5_i64)
+    extreme_restored.doc_ids_for("crystal").should eq(extreme_ids)
+
+    # 5. Bounds check rejects forged doc_table_count without OOM
+    forged = IO::Memory.new
+    forged.write(Bytes[81_u8, 70_u8, 84_u8, 83_u8]) # "QFTS"
+    forged.write_bytes(2_u16, IO::ByteFormat::LittleEndian)
+    forged.write_bytes(0_u16, IO::ByteFormat::LittleEndian)
+    forged.write_bytes(0_u64, IO::ByteFormat::LittleEndian) # doc_count
+    forged.write_bytes(0_u64, IO::ByteFormat::LittleEndian) # total_doc_length
+    forged.write_bytes(1.2_f64, IO::ByteFormat::LittleEndian)
+    forged.write_bytes(0.75_f64, IO::ByteFormat::LittleEndian)
+    forged.write_byte(0_u8) # analyzer flags
+    forged.write_byte(1_u8) # min_token_length
+    forged.write_bytes(0x7FFF_FFFF_u32, IO::ByteFormat::LittleEndian) # bogus huge doc_table_count
+    body = forged.to_slice
+    crc = Digest::CRC32.checksum(body)
+    pkt = Bytes.new(body.size + 4)
+    body.copy_to(pkt)
+    IO::ByteFormat::LittleEndian.encode(crc, pkt[body.size, 4])
+    expect_raises(Querious::Error, /Corrupted segment/) do
+      InvertedIndexSegment.from_bytes(pkt)
+    end
+  end
+
+  it "compacts deleted tombstones via compact! and matches exhaustive BM25 exactly with WAND" do
+    idx = InvertedIndex.new
+    vocab = ["crystal", "rust", "streaming", "columnar", "parquet", "vortex", "engine", "query", "vector", "search", "index", "cache"]
+    rng = Random.new(42)
+
+    400.times do |i|
+      words = Array(String).new(4 + rng.rand(12)) { vocab[rng.rand(vocab.size)] }
+      idx.add_document(i.to_i64, words.join(' '))
+    end
+
+    # Delete 150 documents so tombstones exist before compaction
+    150.times { |i| idx.delete_document((i * 2).to_i64) }
+    idx.doc_count.should eq(250_i64)
+
+    queries = [
+      "crystal streaming engine",
+      "rust parquet vector search",
+      "columnar query index cache",
+      "vortex crystal",
+      "streaming search vector query",
+    ]
+
+    # Verify WAND == exhaustive BM25 BEFORE compact!
+    queries.each do |q|
+      [1, 5, 10, 25].each do |lim|
+        wand_hits = idx.search(q, limit: lim, match_all: false, wand: true)
+        exh_hits = idx.search(q, limit: lim, match_all: false, wand: false)
+        wand_hits.map(&.[0]).should eq(exh_hits.map(&.[0]))
+        wand_hits.each_with_index do |(_, sc), k|
+          sc.should be_close(exh_hits[k][1], 1e-12)
+        end
+      end
+    end
+
+    # Compact tombstones & dead postings
+    before_hits = idx.search("crystal streaming engine", limit: 15)
+    idx.compact!
+    idx.doc_count.should eq(250_i64)
+
+    # Verify identical rankings AFTER compact! (both WAND and exhaustive)
+    after_wand = idx.search("crystal streaming engine", limit: 15, wand: true)
+    after_exh = idx.search("crystal streaming engine", limit: 15, wand: false)
+    after_wand.map(&.[0]).should eq(before_hits.map(&.[0]))
+    after_exh.map(&.[0]).should eq(before_hits.map(&.[0]))
+    after_wand.each_with_index { |(_, sc), k| sc.should be_close(before_hits[k][1], 1e-12) }
+
+    # Verify subsequent inserts & deletes work cleanly after compact!
+    idx.add_document(9999_i64, "unique_post_compact_token crystal")
+    idx.search("unique_post_compact_token").map(&.[0]).should eq([9999_i64])
+    idx.delete_document(9999_i64).should be_true
+    idx.search("unique_post_compact_token").should be_empty
+  end
+
+  it "supports sloppy phrase search, Lucene QueryParser & AST (Boolean/Wildcard/Fuzzy/Boost), highlighting, and SQL fts_query" do
+    idx = InvertedIndex.new
+    idx.add_document(1_i64, "Crystal streaming engine for fast analytics")
+    idx.add_document(2_i64, "Crystal fast distributed streaming engine")
+    idx.add_document(3_i64, "Engine streaming reversed order in Rust")
+    idx.add_document(4_i64, "Python batch processing with pandas")
+    idx.add_document(5_i64, "Database indexing and columnar compression")
+
+    # Sloppy phrase matching: "crystal streaming"
+    # doc 1: pos 0, 1 (slop 0); doc 2: pos 0, 3 (2 intervening words -> slop 2)
+    idx.search_phrase("crystal streaming", slop: 0).map(&.[0]).should eq([1_i64])
+    idx.search_phrase("crystal streaming", slop: 1).map(&.[0]).should eq([1_i64])
+    idx.search_phrase("crystal streaming", slop: 2).map(&.[0]).sort.should eq([1_i64, 2_i64])
+
+    # Transposed order ("streaming engine" vs "engine streaming" in doc 3) needs slop >= 2
+    idx.search_phrase("streaming engine", slop: 0).map(&.[0]).sort.should eq([1_i64, 2_i64])
+    idx.search_phrase("streaming engine", slop: 1).map(&.[0]).sort.should eq([1_i64, 2_i64])
+    idx.search_phrase("streaming engine", slop: 2).map(&.[0]).sort.should eq([1_i64, 2_i64, 3_i64])
+
+    # Segment sloppy phrase parity
+    seg = idx.to_segment
+    seg.search_phrase("streaming engine", slop: 2).map(&.[0]).sort.should eq([1_i64, 2_i64, 3_i64])
+
+    # Lucene QueryParser: Boolean AND/OR/NOT/+/-, grouping, phrase+slop, prefix, wildcard, fuzzy, boost
+    idx.search_query("crystal AND -distributed").map(&.[0]).should eq([1_i64])
+    idx.search_query("(crystal OR rust) AND streaming").map(&.[0]).sort.should eq([1_i64, 2_i64, 3_i64])
+    idx.search_query(%("crystal streaming"~2)).map(&.[0]).sort.should eq([1_i64, 2_i64])
+    idx.search_query("datab*").map(&.[0]).should eq([5_i64])
+    idx.search_query("c?yst*l").map(&.[0]).sort.should eq([1_i64, 2_i64])
+    # Fuzzy Damerau-Levenshtein: transposition "crytsal~1" matches "crystal" (1 transposition edit!)
+    idx.search_query("crytsal~1").map(&.[0]).sort.should eq([1_i64, 2_i64])
+    idx.search_query("pthon~1").map(&.[0]).should eq([4_i64])
+    idx.search_query("pythxx~2").map(&.[0]).should eq([4_i64])
+
+    # Clause boost changes ranking order
+    boosted = idx.search_query("python^10.0 OR crystal^1.0")
+    boosted.first[0].should eq(4_i64)
+
+    # Snippet highlighting
+    snippet = idx.highlight(
+      "Crystal streaming engine for fast real-time analytics workloads",
+      %("streaming engine" OR analytics),
+      pre_tag: "<mark>",
+      post_tag: "</mark>",
+      max_len: 160
+    )
+    snippet.should contain("<mark>streaming</mark>")
+    snippet.should contain("<mark>engine</mark>")
+    snippet.should contain("<mark>analytics</mark>")
+
+    long_text = ("prefix filler words " * 20) + "Crystal streaming engine" + (" suffix filler words" * 20)
+    short_snip = idx.highlight(long_text, "crystal streaming", max_len: 50)
+    short_snip.should contain("<b>Crystal</b>")
+    short_snip.should contain("<b>streaming</b>")
+    short_snip.starts_with?("...").should be_true
+    short_snip.ends_with?("...").should be_true
+
+    # SQL fts_query(text, lucene_query) UDF with zero memory leaks
+    with_checked_pool do |pool|
+      session = Session.new(runtime_env: RuntimeEnv.new(memory_pool: pool))
+      session.register_search_functions
+
+      schema = Schema.new([
+        Field.new("id", DataType.int64, nullable: false),
+        Field.new("body", DataType.utf8_view, nullable: true),
+      ])
+      ids = Int64Array.from_values([1_i64, 2_i64, 3_i64, 4_i64], pool: pool)
+      bodies = Utf8ViewArray.from_nullable([
+        "Crystal streaming engine for analytics",
+        "Rust streaming engine with columnar compression",
+        "Python batch script",
+        nil,
+      ], pool: pool)
+      batch = RecordBatch.new(schema, [ids.as(ColumnArray), bodies.as(ColumnArray)])
+      begin
+        session.register_batches("docs_lq", schema, [batch])
+        res = session.collect(session.sql(
+          %(SELECT id, fts_query(body, '(crytsal~1 OR rust) AND "streaming engine" -python') AS ok FROM docs_lq ORDER BY id)
+        ))
+        begin
+          res[0]["ok"].as(BooleanArray).to_a.should eq([true, true, false, nil])
+        ensure
+          res.each(&.release)
+        end
+      ensure
+        batch.release
+      end
+    end
+  end
 end

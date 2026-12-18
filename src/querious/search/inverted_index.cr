@@ -1,6 +1,7 @@
 require "querious-engine"
 require "./analyzer"
 require "./segment"
+require "./query"
 
 module Querious
   module Search
@@ -28,6 +29,8 @@ module Querious
         getter extra_positions : Array(Int32)
         property live_count : Int32 = 0
         getter total_positions : Int32 = 0
+        property max_tf : Int32 = 0
+        property min_dl : Int32 = Int32::MAX
 
         def initialize
           @idocs = Array(Int32).new(4)
@@ -37,21 +40,25 @@ module Querious
         end
 
         @[AlwaysInline]
-        def append_one(idoc : Int32, pos : Int32) : Nil
+        def append_one(idoc : Int32, pos : Int32, doc_len : Int32) : Nil
           @idocs << idoc
           @tfs << 1
           @pos_or_off << pos
           @live_count += 1
           @total_positions += 1
+          @max_tf = 1 if @max_tf < 1
+          @min_dl = doc_len if doc_len < @min_dl
         end
 
         @[AlwaysInline]
-        def begin_multi(idoc : Int32, tf : Int32) : Nil
+        def begin_multi(idoc : Int32, tf : Int32, doc_len : Int32) : Nil
           @idocs << idoc
           @tfs << tf
           @pos_or_off << @extra_positions.size
           @live_count += 1
           @total_positions += tf
+          @max_tf = tf if tf > @max_tf
+          @min_dl = doc_len if doc_len < @min_dl
         end
 
         @[AlwaysInline]
@@ -716,9 +723,9 @@ module Querious
             @doc_term_pool << tid
             pl = lists_ptr[tid]
             if tf == 1
-              pl.append_one(idoc, tok_pos[head])
+              pl.append_one(idoc, tok_pos[head], doc_len)
             else
-              pl.begin_multi(idoc, tf)
+              pl.begin_multi(idoc, tf, doc_len)
               cur = head
               while cur >= 0
                 pl.push_pos(tok_pos[cur])
@@ -912,14 +919,169 @@ module Querious
         end
       end
 
+      # Reclaims deleted document tombstones, dead postings, and inactive terms,
+      # tightening BM25 WAND upper bounds (`max_tf` / `min_dl`) and shrinking memory.
+      def compact! : Nil
+        @mutex.synchronize do
+          return unless @has_deletions
+
+          old_total = @idoc_to_doc_id.size
+          live_n = @live_doc_count
+          old_to_new_idoc = Array(Int32).new(old_total, -1)
+
+          new_idoc_to_doc_id = Array(Int64).new(live_n)
+          new_idoc_lengths = Array(Int32).new(live_n)
+          new_idoc_deleted = Array(Bool).new(live_n, false)
+          new_doc_id_to_idoc = DocIdMap.new(Math.max(16, live_n * 2))
+
+          docs_sorted = true
+          last_did = Int64::MIN
+          max_did = Int64::MIN
+
+          old_idoc = 0
+          while old_idoc < old_total
+            unless @idoc_deleted[old_idoc]
+              did = @idoc_to_doc_id[old_idoc]
+              new_idoc = new_idoc_to_doc_id.size
+              if new_idoc > 0 && did <= last_did
+                docs_sorted = false
+              end
+              last_did = did
+              max_did = did if new_idoc == 0 || did > max_did
+              old_to_new_idoc[old_idoc] = new_idoc
+              new_doc_id_to_idoc[did] = new_idoc
+              new_idoc_to_doc_id << did
+              new_idoc_lengths << @idoc_lengths[old_idoc]
+            end
+            old_idoc += 1
+          end
+
+          # Rebuild active term dictionary & compacted posting lists
+          old_term_n = @terms.size
+          old_to_new_tid = Array(Int32).new(old_term_n, -1)
+          new_terms = Array(String).new(@active_term_count)
+          new_lists = Array(TermPostingList).new(@active_term_count)
+          new_active = Array(Bool).new(@active_term_count, true)
+          new_hashes = Array(UInt64).new(@active_term_count)
+
+          ti = 0
+          while ti < old_term_n
+            if @term_active[ti]
+              old_pl = @term_lists[ti]
+              comp_pl = TermPostingList.new
+              p_idocs = old_pl.idocs.to_unsafe
+              p_tfs = old_pl.tfs.to_unsafe
+              p_poff = old_pl.pos_or_off.to_unsafe
+              p_epos = old_pl.extra_positions.to_unsafe
+              plen = old_pl.idocs.size
+
+              pi = 0
+              while pi < plen
+                oid = p_idocs[pi]
+                nid = old_to_new_idoc[oid]
+                if nid >= 0
+                  tf = p_tfs[pi]
+                  dl = new_idoc_lengths[nid]
+                  if tf == 1
+                    comp_pl.append_one(nid, p_poff[pi], dl)
+                  else
+                    comp_pl.begin_multi(nid, tf, dl)
+                    ps = p_poff[pi]
+                    k = 0
+                    while k < tf
+                      comp_pl.push_pos(p_epos[ps + k])
+                      k += 1
+                    end
+                  end
+                end
+                pi += 1
+              end
+
+              if comp_pl.live_count > 0
+                new_tid = new_terms.size
+                old_to_new_tid[ti] = new_tid
+                new_terms << @terms[ti]
+                new_lists << comp_pl
+                new_hashes << @term_hashes[ti]
+              end
+            end
+            ti += 1
+          end
+
+          # Rebuild per-doc term pool
+          new_idoc_term_starts = Array(Int32).new(live_n)
+          new_idoc_term_counts = Array(Int32).new(live_n)
+          new_doc_term_pool = Array(Int32).new(@doc_term_pool.size)
+          old_idoc = 0
+          while old_idoc < old_total
+            if old_to_new_idoc[old_idoc] >= 0
+              new_idoc_term_starts << new_doc_term_pool.size
+              ts = @idoc_term_starts[old_idoc]
+              tc = @idoc_term_counts[old_idoc]
+              cnt = 0
+              k = 0
+              while k < tc
+                ntid = old_to_new_tid[@doc_term_pool[ts + k]]
+                if ntid >= 0
+                  new_doc_term_pool << ntid
+                  cnt += 1
+                end
+                k += 1
+              end
+              new_idoc_term_counts << cnt
+            end
+            old_idoc += 1
+          end
+
+          @doc_id_to_idoc = new_doc_id_to_idoc
+          @idoc_to_doc_id = new_idoc_to_doc_id
+          @idoc_lengths = new_idoc_lengths
+          @idoc_deleted = new_idoc_deleted
+          @idoc_term_starts = new_idoc_term_starts
+          @idoc_term_counts = new_idoc_term_counts
+          @doc_term_pool = new_doc_term_pool
+          @score_epoch = Array(UInt32).new(live_n, 0_u32)
+          @score_vals = Array(Float64).new(live_n, 0.0)
+          @score_cur_epoch = 0_u32
+
+          @terms = new_terms
+          @term_lists = new_lists
+          @term_active = new_active
+          @term_hashes = new_hashes
+          @active_term_count = new_terms.size
+          @add_term_epoch = Array(UInt32).new(new_terms.size, 0_u32)
+          @add_term_slot = Array(Int32).new(new_terms.size, 0)
+          @add_epoch = 0_u32
+
+          tcap = 16
+          while tcap < Math.max(16, new_terms.size * 2)
+            tcap <<= 1
+          end
+          rehash_terms(tcap)
+
+          # Clear raw token cache because term IDs were compacted
+          @raw_cache_keys.clear
+          @raw_cache_tids.clear
+          @raw_cache_hashes.clear
+          @raw_cache_buckets.fill(0)
+
+          @has_deletions = false
+          @docs_sorted = docs_sorted
+          @last_doc_id = last_did
+          @max_doc_id = max_did
+        end
+      end
+
       # Searches the index using Okapi BM25 ranking.
       # When `match_all` is `true`, only documents containing every analyzed query
-      # term are returned. Results are ordered by descending BM25 score.
+      # term are returned. Disjunctive top-k queries use exact WAND (Weak-AND)
+      # early termination when `wand: true`.
       def search(
         query : String,
         limit : Int32 = 10,
         match_all : Bool = false,
         corpus_stats : CorpusStats? = nil,
+        wand : Bool = true,
       ) : Array({Int64, Float64})
         return [] of {Int64, Float64} if limit <= 0
 
@@ -942,22 +1104,78 @@ module Querious
             search_conjunctive_tids(tids, limit, corpus_stats)
           else
             return [] of {Int64, Float64} if tids.empty?
-            search_disjunctive_tids(tids, limit, corpus_stats)
+            search_disjunctive_tids(tids, limit, corpus_stats, use_wand: wand)
           end
         end
       end
 
-      # Exact consecutive positional phrase search ranked by BM25.
-      # Preserves token position gaps across stop words.
-      def search_phrase(
-        phrase : String,
+      # Parses a Lucene-syntax query string via `QueryParser` and executes it.
+      def search_query(
+        lucene_query : String,
+        limit : Int32 = 10,
+        corpus_stats : CorpusStats? = nil,
+        default_occur : Occur = Occur::Should,
+      ) : Array({Int64, Float64})
+        parsed = QueryParser.parse(lucene_query, default_occur: default_occur)
+        search(parsed, limit: limit, corpus_stats: corpus_stats)
+      end
+
+      # Executes a structured `Query` AST (`TermQuery`, `PhraseQuery`, `PrefixQuery`,
+      # `WildcardQuery`, `FuzzyQuery`, `BooleanQuery`) with BM25 scoring & clause boosts.
+      def search(
+        query : Query,
         limit : Int32 = 10,
         corpus_stats : CorpusStats? = nil,
       ) : Array({Int64, Float64})
         return [] of {Int64, Float64} if limit <= 0
+        @mutex.synchronize do
+          return [] of {Int64, Float64} if @live_doc_count == 0
+          scores = evaluate_query_unlocked(query, corpus_stats)
+          return [] of {Int64, Float64} if scores.empty?
+          heap = @top_heap
+          heap.clear
+          min_score = -Float64::INFINITY
+          scores.each do |did, sc|
+            min_score = top_k_push(heap, limit, did, sc, min_score)
+          end
+          top_k_finish(heap)
+        end
+      end
+
+      # Generates a highlighted snippet from `text` matching `query` using this index's analyzer.
+      def highlight(
+        text : String,
+        query : String | Query,
+        pre_tag : String = "<b>",
+        post_tag : String = "</b>",
+        max_len : Int32 = 160,
+      ) : String
+        Search.highlight(text, query, analyzer: @analyzer, pre_tag: pre_tag, post_tag: post_tag, max_len: max_len)
+      end
+
+      # Exact (`slop == 0`) or sloppy (`slop > 0`) positional phrase search ranked by BM25.
+      # Preserves token position gaps across stop words.
+      def search_phrase(
+        phrase : String,
+        limit : Int32 = 10,
+        slop : Int32 = 0,
+        corpus_stats : CorpusStats? = nil,
+      ) : Array({Int64, Float64})
+        raise ArgumentError.new("Phrase slop must be >= 0, got #{slop}") if slop < 0
+        return [] of {Int64, Float64} if limit <= 0
 
         @mutex.synchronize do
           return [] of {Int64, Float64} if @live_doc_count == 0
+          search_phrase_unlocked(phrase, limit, slop, corpus_stats)
+        end
+      end
+
+      private def search_phrase_unlocked(
+        phrase : String,
+        limit : Int32,
+        slop : Int32,
+        corpus_stats : CorpusStats?,
+      ) : Array({Int64, Float64})
 
           phrase_tids = Array(Int32).new(8)
           phrase_positions = Array(Int32).new(8)
@@ -1080,46 +1298,67 @@ module Querious
             end
             next unless all_have
 
-            # Verify exact consecutive positional alignment
-            pl0 = lptr[0]
-            p0_idx = fptr[0]
-            tf0 = pl0.tfs.to_unsafe[p0_idx]
+            # Verify exact consecutive (slop == 0) or sloppy (slop > 0) positional alignment
+            matched = if slop == 0
+                        pl0 = lptr[0]
+                        p0_idx = fptr[0]
+                        tf0 = pl0.tfs.to_unsafe[p0_idx]
 
-            matched = false
-            if tf0 == 1
-              start_pos = pl0.pos_or_off.to_unsafe[p0_idx]
-              all_aligned = true
-              li = 1
-              while li < pcount
-                unless lptr[li].has_position_at?(fptr[li], start_pos + roffs[li])
-                  all_aligned = false
-                  break
-                end
-                li += 1
-              end
-              matched = all_aligned
-            else
-              ps0 = pl0.pos_or_off.to_unsafe[p0_idx]
-              pos0_ptr = pl0.extra_positions.to_unsafe
-              k = 0
-              while k < tf0
-                start_pos = pos0_ptr[ps0 + k]
-                all_aligned = true
-                li = 1
-                while li < pcount
-                  unless lptr[li].has_position_at?(fptr[li], start_pos + roffs[li])
-                    all_aligned = false
-                    break
-                  end
-                  li += 1
-                end
-                if all_aligned
-                  matched = true
-                  break
-                end
-                k += 1
-              end
-            end
+                        found = false
+                        if tf0 == 1
+                          start_pos = pl0.pos_or_off.to_unsafe[p0_idx]
+                          all_aligned = true
+                          li = 1
+                          while li < pcount
+                            unless lptr[li].has_position_at?(fptr[li], start_pos + roffs[li])
+                              all_aligned = false
+                              break
+                            end
+                            li += 1
+                          end
+                          found = all_aligned
+                        else
+                          ps0 = pl0.pos_or_off.to_unsafe[p0_idx]
+                          pos0_ptr = pl0.extra_positions.to_unsafe
+                          k = 0
+                          while k < tf0
+                            start_pos = pos0_ptr[ps0 + k]
+                            all_aligned = true
+                            li = 1
+                            while li < pcount
+                              unless lptr[li].has_position_at?(fptr[li], start_pos + roffs[li])
+                                all_aligned = false
+                                break
+                              end
+                              li += 1
+                            end
+                            if all_aligned
+                              found = true
+                              break
+                            end
+                            k += 1
+                          end
+                        end
+                        found
+                      else
+                        single_storage = Array(Int32).new(pcount, 0)
+                        pos_lists = Array(Slice(Int32)).new(pcount)
+                        li = 0
+                        while li < pcount
+                          pl = lptr[li]
+                          pidx = fptr[li]
+                          tf = pl.tfs.to_unsafe[pidx]
+                          if tf == 1
+                            single_storage[li] = pl.pos_or_off.to_unsafe[pidx]
+                            pos_lists << Slice.new(single_storage.to_unsafe + li, 1)
+                          else
+                            ps = pl.pos_or_off.to_unsafe[pidx]
+                            pos_lists << Slice.new(pl.extra_positions.to_unsafe + ps, tf)
+                          end
+                          li += 1
+                        end
+                        Search.sloppy_phrase_match?(pos_lists, rel_offsets, slop)
+                      end
             next unless matched
 
             # Score matching doc using precomputed IDFs
@@ -1153,7 +1392,6 @@ module Querious
           end
 
           top_k_finish(heap)
-        end
       end
 
       # Prefix search matching all indexed terms starting with each normalized
@@ -1188,10 +1426,71 @@ module Querious
         end
       end
 
+      private struct WandCursor
+        property idocs : Pointer(Int32)
+        property tfs : Pointer(Int32)
+        property len : Int32
+        property pos : Int32
+        property cur_idoc : Int32
+        property idf_k1p1 : Float64
+        property ub : Float64
+        property term_ord : Int32
+
+        def initialize(@idocs, @tfs, @len, @idf_k1p1, @ub, @term_ord)
+          @pos = 0
+          @cur_idoc = @len > 0 ? @idocs[0] : Int32::MAX
+        end
+
+        @[AlwaysInline]
+        def advance_one : Bool
+          @pos += 1
+          if @pos < @len
+            @cur_idoc = @idocs[@pos]
+            true
+          else
+            @cur_idoc = Int32::MAX
+            false
+          end
+        end
+
+        @[AlwaysInline]
+        def advance_to(target : Int32) : Bool
+          cur = @pos
+          alen = @len
+          arr = @idocs
+          if cur < alen && arr[cur] < target
+            step = 1
+            while cur + step < alen && arr[cur + step] < target
+              cur += step
+              step <<= 1
+            end
+            lo = cur
+            hi = Math.min(cur + step, alen - 1)
+            while lo <= hi
+              mid = lo + ((hi - lo) >> 1)
+              if arr[mid] < target
+                lo = mid + 1
+              else
+                hi = mid - 1
+              end
+            end
+            @pos = lo
+          end
+          if @pos < alen
+            @cur_idoc = arr[@pos]
+            true
+          else
+            @cur_idoc = Int32::MAX
+            false
+          end
+        end
+      end
+
       private def search_disjunctive_tids(
         tids : Array(Int32),
         limit : Int32,
         corpus_stats : CorpusStats?,
+        use_wand : Bool = true,
       ) : Array({Int64, Float64})
         n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
         avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @live_doc_count.to_f64)
@@ -1232,6 +1531,188 @@ module Querious
           end
           return top_k_finish(heap)
         end
+
+        # WAND (Weak-AND) early termination for multi-term top-k disjunctive BM25 queries
+        if use_wand && tids.size >= 2
+          return search_disjunctive_wand_tids(
+            tids, limit, corpus_stats, n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1
+          )
+        end
+
+        search_disjunctive_exhaustive_tids(
+          tids, limit, corpus_stats, n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1
+        )
+      end
+
+      # Exact WAND (Broder et al. 2003) top-k disjunctive BM25 traversal with
+      # per-posting-list `max_tf` / `min_dl` upper bounds and galloping skips.
+      private def search_disjunctive_wand_tids(
+        tids : Array(Int32),
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+        n : Int64,
+        avgdl : Float64,
+        one_minus_b : Float64,
+        b_over_avgdl : Float64,
+        k1 : Float64,
+        k1_plus_1 : Float64,
+      ) : Array({Int64, Float64})
+        tcnt = tids.size
+        cursors = Array(WandCursor).new(tcnt)
+        ti = 0
+        while ti < tcnt
+          tid = tids.to_unsafe[ti]
+          pl = @term_lists[tid]
+          if pl.idocs.size > 0 && pl.live_count > 0
+            df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
+            idf = compute_idf(n, df)
+            idf_k1p1 = idf * k1_plus_1
+            max_tf = pl.max_tf.to_f64
+            min_dl = pl.min_dl == Int32::MAX ? 0.0 : pl.min_dl.to_f64
+            min_dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * min_dl) : 1.0
+            ub = idf > 0.0 ? (idf_k1p1 * max_tf) / (max_tf + k1 * min_dl_norm) : 0.0
+            cursors << WandCursor.new(pl.idocs.to_unsafe, pl.tfs.to_unsafe, pl.idocs.size, idf_k1p1, ub, ti)
+          end
+          ti += 1
+        end
+
+        active = cursors.size
+        return [] of {Int64, Float64} if active == 0
+
+        cptr = cursors.to_unsafe
+        # Initial insertion sort by cur_idoc ascending
+        sort_wand_cursors(cptr, active)
+
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
+
+        heap = @top_heap
+        heap.clear
+        min_score = -Float64::INFINITY
+
+        while active > 0
+          full = heap.size == limit
+          threshold = full ? min_score - 1e-12 : -Float64::INFINITY
+
+          # Find pivot term index where cumulative upper bound reaches threshold
+          sum_ub = 0.0
+          p = 0
+          while p < active
+            sum_ub += cptr[p].ub
+            break if !full || sum_ub >= threshold
+            p += 1
+          end
+          break if p >= active # Early termination: no remaining doc can enter top-k!
+
+          pivot = cptr[p].cur_idoc
+          # Extend p to include all cursors currently positioned at `pivot`
+          while p + 1 < active && cptr[p + 1].cur_idoc == pivot
+            p += 1
+          end
+
+          if cptr[0].cur_idoc == pivot
+            # All cursors 0..p are at `pivot`: evaluate exact BM25 score for `pivot`
+            if no_del || !del[pivot]
+              dl = dlens_all[pivot]
+              dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
+              k1_dl = k1 * dl_norm
+              score = 0.0
+              j = 0
+              while j <= p
+                tf = cptr[j].tfs[cptr[j].pos].to_f64
+                score += (cptr[j].idf_k1p1 * tf) / (tf + k1_dl)
+                j += 1
+              end
+              min_score = top_k_push(heap, limit, dids_all[pivot], score, min_score)
+            end
+
+            # Advance all cursors 0..p by one posting and compact exhausted cursors
+            write_idx = 0
+            j = 0
+            while j <= p
+              c = cptr[j]
+              if c.advance_one
+                cptr[write_idx] = c
+                write_idx += 1
+              end
+              j += 1
+            end
+            # Shift remaining cursors p+1...active down if any cursor exhausted
+            if write_idx <= p
+              k = p + 1
+              while k < active
+                cptr[write_idx] = cptr[k]
+                write_idx += 1
+                k += 1
+              end
+              active = write_idx
+            end
+            sort_wand_cursors(cptr, active)
+          else
+            # Advance the cursor in 0...p with largest upper bound (or 0) to >= pivot
+            pick = 0
+            best_ub = cptr[0].ub
+            j = 1
+            while j < p && cptr[j].cur_idoc < pivot
+              if cptr[j].ub > best_ub
+                best_ub = cptr[j].ub
+                pick = j
+              end
+              j += 1
+            end
+            c = cptr[pick]
+            if c.advance_to(pivot)
+              cptr[pick] = c
+              sort_wand_cursors(cptr, active)
+            else
+              # Exhausted: remove `pick`
+              k = pick
+              while k + 1 < active
+                cptr[k] = cptr[k + 1]
+                k += 1
+              end
+              active -= 1
+            end
+          end
+        end
+
+        top_k_finish(heap)
+      end
+
+      @[AlwaysInline]
+      private def sort_wand_cursors(cptr : Pointer(WandCursor), n : Int32) : Nil
+        i = 1
+        while i < n
+          key = cptr[i]
+          kd = key.cur_idoc
+          ko = key.term_ord
+          j = i - 1
+          while j >= 0 && (cptr[j].cur_idoc > kd || (cptr[j].cur_idoc == kd && cptr[j].term_ord > ko))
+            cptr[j + 1] = cptr[j]
+            j -= 1
+          end
+          cptr[j + 1] = key
+          i += 1
+        end
+      end
+
+      private def search_disjunctive_exhaustive_tids(
+        tids : Array(Int32),
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+        n : Int64,
+        avgdl : Float64,
+        one_minus_b : Float64,
+        b_over_avgdl : Float64,
+        k1 : Float64,
+        k1_plus_1 : Float64,
+      ) : Array({Int64, Float64})
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
 
         # Multi-term disjunctive path using generation-stamped dense score array (ZERO Hash allocations!)
         @score_cur_epoch &+= 1_u32
@@ -1291,6 +1772,216 @@ module Querious
           i += 1
         end
         top_k_finish(heap)
+      end
+
+      # ------------------------------------------------------------------
+      # Structured Query AST Evaluation
+      # ------------------------------------------------------------------
+      private def evaluate_query_unlocked(
+        query : Query,
+        corpus_stats : CorpusStats?,
+      ) : Hash(Int64, Float64)
+        boost = query.boost
+        raw = case query
+              when TermQuery
+                tids = Array(Int32).new(4)
+                missing = false
+                @analyzer.each_analyzed_term_bytes(query.term) do |tb, _pos|
+                  tid = lookup_term_id_bytes(tb)
+                  if tid < 0
+                    missing = true
+                  else
+                    tids << tid unless tids.includes?(tid)
+                  end
+                end
+                if missing || tids.empty?
+                  {} of Int64 => Float64
+                elsif tids.size == 1
+                  score_tids_map(tids, corpus_stats)
+                else
+                  hits = search_conjunctive_tids(tids, @live_doc_count, corpus_stats)
+                  h = Hash(Int64, Float64).new(initial_capacity: hits.size)
+                  hits.each { |did, sc| h[did] = sc }
+                  h
+                end
+              when PhraseQuery
+                hits = search_phrase_unlocked(query.phrase, @live_doc_count, query.slop, corpus_stats)
+                h = Hash(Int64, Float64).new(initial_capacity: hits.size)
+                hits.each { |did, sc| h[did] = sc }
+                h
+              when PrefixQuery
+                prefixes = @analyzer.normalize_prefixes(query.prefix).uniq
+                if prefixes.empty?
+                  {} of Int64 => Float64
+                else
+                  matched_tids = [] of Int32
+                  @terms.size.times do |i|
+                    if @term_active[i] && prefixes.any? { |p| @terms[i].starts_with?(p) }
+                      matched_tids << i
+                    end
+                  end
+                  score_tids_map(matched_tids, corpus_stats)
+                end
+              when WildcardQuery
+                pat = query.pattern.downcase
+                if pat.empty?
+                  {} of Int64 => Float64
+                else
+                  matched_tids = [] of Int32
+                  @terms.size.times do |i|
+                    if @term_active[i] && Search.wildcard_match?(pat, @terms[i])
+                      matched_tids << i
+                    end
+                  end
+                  score_tids_map(matched_tids, corpus_stats)
+                end
+              when FuzzyQuery
+                analyzed = @analyzer.tokenize(query.term)
+                target = analyzed.first? || query.term.downcase
+                raw_target = query.term.downcase
+                max_d = query.max_edit_distance
+                if target.empty?
+                  {} of Int64 => Float64
+                else
+                  scores = {} of Int64 => Float64
+                  @terms.size.times do |i|
+                    next unless @term_active[i]
+                    t = @terms[i]
+                    d = Search.damerau_levenshtein(target, t, max_d)
+                    if d > max_d && raw_target != target
+                      d = Search.damerau_levenshtein(raw_target, t, max_d)
+                    end
+                    next if d > max_d
+                    # Penalize higher edit distances slightly so exact/closer matches rank higher
+                    fuzz_factor = 1.0 - (d.to_f64 / (max_d + 1).to_f64)
+                    term_scores = score_tids_map([i], corpus_stats)
+                    term_scores.each do |did, sc|
+                      scores[did] = (scores[did]? || 0.0) + sc * fuzz_factor
+                    end
+                  end
+                  scores
+                end
+              when BooleanQuery
+                evaluate_boolean_unlocked(query, corpus_stats)
+              else
+                {} of Int64 => Float64
+              end
+
+        if boost != 1.0 && !raw.empty?
+          raw.transform_values! { |v| v * boost }
+        end
+        raw
+      end
+
+      private def evaluate_boolean_unlocked(
+        bq : BooleanQuery,
+        corpus_stats : CorpusStats?,
+      ) : Hash(Int64, Float64)
+        musts = [] of Query
+        shoulds = [] of Query
+        must_nots = [] of Query
+        bq.clauses.each do |c|
+          case c.occur
+          when .must?     then musts << c.query
+          when .should?   then shoulds << c.query
+          when .must_not? then must_nots << c.query
+          end
+        end
+
+        acc = if !musts.empty?
+                cur = evaluate_query_unlocked(musts[0], corpus_stats)
+                (1...musts.size).each do |i|
+                  break if cur.empty?
+                  nxt = evaluate_query_unlocked(musts[i], corpus_stats)
+                  intersected = Hash(Int64, Float64).new
+                  cur.each do |did, sc|
+                    if sc2 = nxt[did]?
+                      intersected[did] = sc + sc2
+                    end
+                  end
+                  cur = intersected
+                end
+                # Add optional Should boosts to already-matched Must documents
+                unless cur.empty?
+                  shoulds.each do |sq|
+                    s_scores = evaluate_query_unlocked(sq, corpus_stats)
+                    s_scores.each do |did, sc|
+                      cur[did] += sc if cur.has_key?(did)
+                    end
+                  end
+                end
+                cur
+              elsif !shoulds.empty?
+                union = {} of Int64 => Float64
+                shoulds.each do |sq|
+                  s_scores = evaluate_query_unlocked(sq, corpus_stats)
+                  s_scores.each do |did, sc|
+                    union[did] = (union[did]? || 0.0) + sc
+                  end
+                end
+                union
+              elsif !must_nots.empty?
+                # Pure negation: all live docs with score 1.0 before exclusions
+                all_live = Hash(Int64, Float64).new(initial_capacity: @live_doc_count)
+                @idoc_to_doc_id.size.times do |idoc|
+                  all_live[@idoc_to_doc_id[idoc]] = 1.0 unless @idoc_deleted[idoc]
+                end
+                all_live
+              else
+                {} of Int64 => Float64
+              end
+
+        unless acc.empty?
+          must_nots.each do |mnq|
+            excluded = evaluate_query_unlocked(mnq, corpus_stats)
+            excluded.each_key { |did| acc.delete(did) }
+          end
+        end
+
+        acc
+      end
+
+      private def score_tids_map(
+        tids : Array(Int32),
+        corpus_stats : CorpusStats?,
+      ) : Hash(Int64, Float64)
+        out_scores = {} of Int64 => Float64
+        return out_scores if tids.empty?
+
+        n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
+        avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @live_doc_count.to_f64)
+        one_minus_b = 1.0 - @b
+        b_over_avgdl = avgdl > 0.0 ? (@b / avgdl) : 0.0
+        k1 = @k1
+        k1_plus_1 = k1 + 1.0
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
+
+        tids.each do |tid|
+          pl = @term_lists[tid]
+          df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
+          idf = compute_idf(n, df)
+          idf_k1p1 = idf * k1_plus_1
+          idocs = pl.idocs.to_unsafe
+          tfs = pl.tfs.to_unsafe
+          plen = pl.idocs.size
+          i = 0
+          while i < plen
+            idoc = idocs[i]
+            tf = tfs[i].to_f64
+            i += 1
+            next unless no_del || !del[idoc]
+            dl = dlens_all[idoc]
+            dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
+            sc = (idf_k1p1 * tf) / (tf + k1 * dl_norm)
+            did = dids_all[idoc]
+            out_scores[did] = (out_scores[did]? || 0.0) + sc
+          end
+        end
+
+        out_scores
       end
 
       private def search_conjunctive_tids(
@@ -1619,6 +2310,7 @@ module Querious
       MatchAll
       Phrase
       Prefix
+      Lucene
     end
 
     # `TableProvider` exposing an `InvertedIndex` search result (`doc_id : Int64`,
@@ -1794,6 +2486,8 @@ module Querious
             @index.search_phrase(@query, limit: effective_limit)
           when .prefix?
             @index.search_prefix(@query, limit: effective_limit)
+          when .lucene?
+            @index.search_query(@query, limit: effective_limit)
           else
             [] of {Int64, Float64}
           end

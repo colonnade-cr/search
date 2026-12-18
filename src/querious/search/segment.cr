@@ -1,5 +1,6 @@
 require "digest/crc32"
 require "./analyzer"
+require "./query"
 
 module Querious
   module Search
@@ -52,11 +53,13 @@ module Querious
     # compressed sorted `doc_id` posting lists (plus optional delta-varint
     # token positions) and an IEEE CRC32 integrity checksum.
     class InvertedIndexSegment
-      MAGIC            = Bytes[81, 70, 84, 83] # "QFTS"
-      VERSION          = 1_u16
-      FLAG_POSITIONS   = 0x0001_u16
-      ANALYZER_STOP    = 0x01_u8
-      ANALYZER_STEM    = 0x02_u8
+      MAGIC                 = Bytes[81, 70, 84, 83] # "QFTS"
+      VERSION_V1            = 1_u16
+      VERSION               = 2_u16
+      FLAG_POSITIONS        = 0x0001_u16
+      FLAG_CUSTOM_STOPWORDS = 0x0002_u16
+      ANALYZER_STOP         = 0x01_u8
+      ANALYZER_STEM         = 0x02_u8
 
       getter analyzer : Analyzer
       getter k1 : Float64
@@ -178,12 +181,21 @@ module Querious
         max_terms : Int64? = nil,
       ) : InvertedIndexSegment
         doc_len_map = {} of Int64 => Int32
+        doc_terms_map = {} of Int64 => Array(String)
         term_map = {} of String => Hash(Int64, SegmentPosting)
         total_len = 0_i64
 
         docs.each do |doc_id, text|
           if prev_len = doc_len_map[doc_id]?
             total_len -= prev_len.to_i64
+            if prev_terms = doc_terms_map.delete(doc_id)
+              prev_terms.each do |old_term|
+                if old_plist = term_map[old_term]?
+                  old_plist.delete(doc_id)
+                  term_map.delete(old_term) if old_plist.empty?
+                end
+              end
+            end
           end
 
           if include_positions
@@ -202,6 +214,7 @@ module Querious
               end
             end
 
+            recorded_terms = Array(String).new(tpos.size)
             tpos.each do |term, positions|
               plist = term_map[term]?
               unless plist
@@ -210,7 +223,9 @@ module Querious
                 term_map[term] = plist
               end
               plist[doc_id] = SegmentPosting.new(doc_id, positions.size, positions)
+              recorded_terms << term
             end
+            doc_terms_map[doc_id] = recorded_terms
           else
             tokens = analyzer.tokenize(text)
             doc_len = tokens.size
@@ -220,6 +235,7 @@ module Querious
             tfs = {} of String => Int32
             tokens.each { |term| tfs[term] = (tfs[term]? || 0) + 1 }
 
+            recorded_terms = Array(String).new(tfs.size)
             tfs.each do |term, tf|
               plist = term_map[term]?
               unless plist
@@ -228,7 +244,9 @@ module Querious
                 term_map[term] = plist
               end
               plist[doc_id] = SegmentPosting.new(doc_id, tf)
+              recorded_terms << term
             end
+            doc_terms_map[doc_id] = recorded_terms
           end
         end
 
@@ -374,12 +392,14 @@ module Querious
         end
       end
 
-      # Exact consecutive positional phrase search over this persisted segment.
+      # Consecutive or sloppy positional phrase search over this persisted segment.
       def search_phrase(
         phrase : String,
         limit : Int32 = 10,
+        slop : Int32 = 0,
         corpus_stats : CorpusStats? = nil,
       ) : Array({Int64, Float64})
+        raise ArgumentError.new("Phrase slop must be >= 0, got #{slop}") if slop < 0
         return [] of {Int64, Float64} if limit <= 0 || @doc_count == 0 || !@has_positions
 
         phrase_tokens = @analyzer.tokenize_with_positions(phrase)
@@ -419,32 +439,49 @@ module Querious
         e0 = @term_posting_starts[ti0 + 1]
 
         cand_ids.each do |doc_id|
-          p0 = find_posting_index(s0, e0, doc_id)
-          next if p0 < 0
-          ps0 = @posting_pos_starts[p0]
-          pe0 = @posting_pos_starts[p0 + 1]
+          matched = if slop == 0
+                      p0 = find_posting_index(s0, e0, doc_id)
+                      next if p0 < 0
+                      ps0 = @posting_pos_starts[p0]
+                      pe0 = @posting_pos_starts[p0 + 1]
 
-          matched = false
-          k0 = ps0
-          while k0 < pe0
-            start_pos = @posting_positions[k0]
-            ok = true
-            i = 1
-            while i < term_indices.size
-              tii = term_indices[i]
-              pi = find_posting_index(@term_posting_starts[tii], @term_posting_starts[tii + 1], doc_id)
-              if pi < 0 || !has_position_in_range?(@posting_pos_starts[pi], @posting_pos_starts[pi + 1], start_pos + rel_offsets[i])
-                ok = false
-                break
-              end
-              i += 1
-            end
-            if ok
-              matched = true
-              break
-            end
-            k0 += 1
-          end
+                      found = false
+                      k0 = ps0
+                      while k0 < pe0
+                        start_pos = @posting_positions[k0]
+                        ok = true
+                        i = 1
+                        while i < term_indices.size
+                          tii = term_indices[i]
+                          pi = find_posting_index(@term_posting_starts[tii], @term_posting_starts[tii + 1], doc_id)
+                          if pi < 0 || !has_position_in_range?(@posting_pos_starts[pi], @posting_pos_starts[pi + 1], start_pos + rel_offsets[i])
+                            ok = false
+                            break
+                          end
+                          i += 1
+                        end
+                        if ok
+                          found = true
+                          break
+                        end
+                        k0 += 1
+                      end
+                      found
+                    else
+                      pos_lists = Array(Slice(Int32)).new(term_indices.size)
+                      all_ok = true
+                      term_indices.each do |tii|
+                        pi = find_posting_index(@term_posting_starts[tii], @term_posting_starts[tii + 1], doc_id)
+                        if pi < 0
+                          all_ok = false
+                          break
+                        end
+                        ps = @posting_pos_starts[pi]
+                        pe = @posting_pos_starts[pi + 1]
+                        pos_lists << Slice.new(@posting_positions.to_unsafe + ps, pe - ps)
+                      end
+                      all_ok && Search.sloppy_phrase_match?(pos_lists, rel_offsets, slop)
+                    end
           next unless matched
           scored << {doc_id, bm25_doc_score_indexed(doc_id, unique_tids, idfs, avgdl)}
         end
@@ -501,10 +538,12 @@ module Querious
         buf = Pointer(UInt8).malloc(cap)
         pos = 0
 
-        # Header
+        # Header (QFTS v2; backward-compatible with v1 reader)
+        has_custom_sw = @analyzer.remove_stopwords? && !@analyzer.stopwords.same?(Analyzer::DEFAULT_STOPWORDS) && @analyzer.stopwords != Analyzer::DEFAULT_STOPWORDS
         buf.copy_from(MAGIC.to_unsafe, 4); pos += 4
         pos = write_le16(buf, pos, VERSION)
         flags = @has_positions ? FLAG_POSITIONS : 0_u16
+        flags |= FLAG_CUSTOM_STOPWORDS if has_custom_sw
         pos = write_le16(buf, pos, flags)
         pos = write_le64(buf, pos, @doc_count.unsafe_as(UInt64))
         pos = write_le64(buf, pos, @total_doc_length.unsafe_as(UInt64))
@@ -516,6 +555,21 @@ module Querious
         aflags |= ANALYZER_STEM if @analyzer.stem?
         buf[pos] = aflags; pos += 1
         buf[pos] = @analyzer.min_token_length.clamp(0, 255).to_u8; pos += 1
+
+        if has_custom_sw
+          sw_sorted = @analyzer.stopwords.to_a.sort!
+          sw_bytes = sw_sorted.sum { |w| w.bytesize + 5 } + 10
+          buf, cap = ensure_cap(buf, cap, pos + sw_bytes)
+          pos = write_uvarint_ptr(buf, pos, sw_sorted.size.to_u64)
+          sw_sorted.each do |w|
+            wlen = w.bytesize
+            pos = write_uvarint_ptr(buf, pos, wlen.to_u64)
+            if wlen > 0
+              (buf + pos).copy_from(w.to_unsafe, wlen)
+              pos += wlen
+            end
+          end
+        end
 
         # Document table
         doc_n = @doc_ids.size
@@ -530,7 +584,8 @@ module Querious
           i = 1
           while i < doc_n
             did = dids[i]
-            pos = write_uvarint_ptr(buf, pos, (did - prev_id).to_u64)
+            delta_u = did.unsafe_as(UInt64) &- prev_id.unsafe_as(UInt64)
+            pos = write_uvarint_ptr(buf, pos, delta_u)
             pos = write_uvarint_ptr(buf, pos, dlens[i].to_u64)
             prev_id = did
             i += 1
@@ -592,7 +647,8 @@ module Querious
             pi = s + 1
             while pi < e
               did = p_dids[pi]
-              pos = write_uvarint_ptr(buf, pos, (did - prev_did).to_u64)
+              delta_u = did.unsafe_as(UInt64) &- prev_did.unsafe_as(UInt64)
+              pos = write_uvarint_ptr(buf, pos, delta_u)
               pos = write_uvarint_ptr(buf, pos, p_tfs[pi].to_u64)
               if has_pos
                 ps = p_pstarts[pi]
@@ -651,10 +707,13 @@ module Querious
 
         pos = 4
         version = read_le16(ptr, pos); pos += 2
-        raise Error.new("Unsupported InvertedIndexSegment version #{version}") unless version == VERSION
+        unless version == VERSION_V1 || version == VERSION
+          raise Error.new("Unsupported InvertedIndexSegment version #{version}")
+        end
 
         flags = read_le16(ptr, pos); pos += 2
         has_positions = (flags & FLAG_POSITIONS) != 0_u16
+        has_custom_sw = version >= VERSION && (flags & FLAG_CUSTOM_STOPWORDS) != 0_u16
 
         _doc_count = read_le64(ptr, pos).unsafe_as(Int64); pos += 8
         total_doc_length = read_le64(ptr, pos).unsafe_as(Int64); pos += 8
@@ -664,14 +723,40 @@ module Querious
         raise Error.new("Unexpected EOF reading analyzer flags") if pos + 2 > len
         aflags = ptr[pos]; pos += 1
         min_tok = ptr[pos].to_i32; pos += 1
+
+        stopwords = Analyzer::DEFAULT_STOPWORDS
+        if has_custom_sw
+          sw_count_u, pos = read_uvarint_ptr(ptr, pos, len)
+          rem_sw = (len - pos).to_u64
+          raise Error.new("Corrupted segment: stopword count #{sw_count_u} exceeds remaining bytes") if sw_count_u > rem_sw
+          sw_count = sw_count_u.to_i32
+          custom_sw = Set(String).new(initial_capacity: sw_count)
+          sw_count.times do
+            wlen_u, pos = read_uvarint_ptr(ptr, pos, len)
+            raise Error.new("Corrupted segment: stopword length exceeds remaining bytes") if wlen_u > (len - pos).to_u64
+            wlen = wlen_u.to_i32
+            custom_sw << (wlen > 0 ? String.new(Slice.new(ptr + pos, wlen)) : "")
+            pos += wlen
+          end
+          stopwords = custom_sw
+        end
+
         analyzer = Analyzer.new(
           remove_stopwords: (aflags & ANALYZER_STOP) != 0_u8,
           stem: (aflags & ANALYZER_STEM) != 0_u8,
+          stopwords: stopwords,
           min_token_length: min_tok,
         )
 
         raise Error.new("Unexpected EOF reading document table") if pos + 4 > len
-        doc_table_count = read_le32(ptr, pos).to_i32; pos += 4
+        doc_table_count_u = read_le32(ptr, pos); pos += 4
+        if doc_table_count_u > 0_u32
+          min_doc_bytes = 9_u64 + (doc_table_count_u.to_u64 - 1_u64) * 2_u64
+          if min_doc_bytes > (len - pos).to_u64
+            raise Error.new("Corrupted segment: doc_table_count #{doc_table_count_u} exceeds remaining bytes")
+          end
+        end
+        doc_table_count = doc_table_count_u.to_i32
         doc_ids = Array(Int64).new(doc_table_count)
         doc_lengths = Array(Int32).new(doc_table_count)
         if doc_table_count > 0
@@ -685,7 +770,7 @@ module Querious
           while i < doc_table_count
             delta, pos = read_uvarint_ptr(ptr, pos, len)
             dlen, pos = read_uvarint_ptr(ptr, pos, len)
-            did = prev_id + delta.to_i64
+            did = (prev_id.unsafe_as(UInt64) &+ delta).unsafe_as(Int64)
             doc_ids << did
             doc_lengths << dlen.to_i32
             prev_id = did
@@ -694,7 +779,11 @@ module Querious
         end
 
         raise Error.new("Unexpected EOF reading term count") if pos + 4 > len
-        term_count = read_le32(ptr, pos).to_i32; pos += 4
+        term_count_u = read_le32(ptr, pos); pos += 4
+        if term_count_u.to_u64 * 2_u64 > (len - pos).to_u64
+          raise Error.new("Corrupted segment: term_count #{term_count_u} exceeds remaining bytes")
+        end
+        term_count = term_count_u.to_i32
         terms = Array(String).new(term_count)
         term_posting_starts = Array(Int32).new(term_count + 1)
 
@@ -707,13 +796,19 @@ module Querious
         ti = 0
         while ti < term_count
           tlen_u, pos = read_uvarint_ptr(ptr, pos, len)
+          raise Error.new("Unexpected EOF reading term bytes") if tlen_u > (len - pos).to_u64
           tlen = tlen_u.to_i32
-          raise Error.new("Unexpected EOF reading term bytes") if pos + tlen > len
           terms << (tlen > 0 ? String.new(Slice.new(ptr + pos, tlen)) : "")
           pos += tlen
 
           term_posting_starts << posting_doc_ids.size
           pcount_u, pos = read_uvarint_ptr(ptr, pos, len)
+          if pcount_u > 0_u64
+            min_p_bytes = 9_u64 + (pcount_u - 1_u64) * 2_u64
+            if min_p_bytes > (len - pos).to_u64
+              raise Error.new("Corrupted segment: posting count #{pcount_u} exceeds remaining bytes")
+            end
+          end
           pcount = pcount_u.to_i32
 
           if pcount > 0
@@ -725,6 +820,7 @@ module Querious
             if has_positions
               posting_pos_starts << posting_positions.size
               pc_u, pos = read_uvarint_ptr(ptr, pos, len)
+              raise Error.new("Corrupted segment: position count #{pc_u} exceeds remaining bytes") if pc_u > (len - pos).to_u64
               pc = pc_u.to_i32
               prev_p = 0
               k = 0
@@ -742,12 +838,13 @@ module Querious
             while pi < pcount
               ddelta, pos = read_uvarint_ptr(ptr, pos, len)
               tf_u, pos = read_uvarint_ptr(ptr, pos, len)
-              did = prev_did + ddelta.to_i64
+              did = (prev_did.unsafe_as(UInt64) &+ ddelta).unsafe_as(Int64)
               posting_doc_ids << did
               posting_tfs << tf_u.to_i32
               if has_positions
                 posting_pos_starts << posting_positions.size
                 pc_u, pos = read_uvarint_ptr(ptr, pos, len)
+                raise Error.new("Corrupted segment: position count #{pc_u} exceeds remaining bytes") if pc_u > (len - pos).to_u64
                 pc = pc_u.to_i32
                 if pc == 1
                   p0, pos = read_uvarint_ptr(ptr, pos, len)

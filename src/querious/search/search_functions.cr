@@ -1,5 +1,6 @@
 require "querious-engine"
 require "./analyzer"
+require "./query"
 require "./segment"
 
 module Querious
@@ -22,6 +23,7 @@ module Querious
     ) : Nil
       register_fts_match(session, analyzer, "fts_match", match_all: true)
       register_fts_match(session, analyzer, "fts_match_any", match_all: false)
+      register_fts_query(session, analyzer)
       register_bm25_score(
         session,
         analyzer,
@@ -120,6 +122,85 @@ module Querious
                       end
 
             if matched
+              val_ptr[i >> 3] |= (1_u8 << (i & 7))
+            end
+            vb.append(true)
+          end
+
+          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
+        rescue ex
+          val_buf.release
+          vb.release
+          raise ex
+        end
+      end
+    end
+
+    private def self.register_fts_query(
+      session : Session,
+      analyzer : Analyzer,
+    ) : Nil
+      session.register_udf("fts_query", Columnar::DataType.boolean) do |args, pool|
+        unless args.size == 2
+          raise ArgumentError.new("fts_query expects 2 arguments (text, lucene_query)")
+        end
+
+        text_col = args[0]
+        query_col = args[1]
+        len = text_col.length
+
+        words = Columnar::ValidityBitmap.words_for_bits(len)
+        val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+        val_ptr = val_buf.data_ptr
+        vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+
+        const_query = query_col.is_a?(Columnar::ConstantArray)
+        const_query_str = const_query ? read_string(query_col, 0) : nil
+        const_parsed : Query? = if const_query_str
+                                  begin
+                                    QueryParser.parse(const_query_str)
+                                  rescue ArgumentError
+                                    nil
+                                  end
+                                else
+                                  nil
+                                end
+
+        last_query : String? = nil
+        cached_parsed : Query? = nil
+
+        begin
+          len.times do |i|
+            text = read_string(text_col, i)
+            if text.nil?
+              vb.append(false)
+              next
+            end
+
+            parsed = if const_query
+                       const_parsed
+                     else
+                       q_str = read_string(query_col, i)
+                       if q_str.nil?
+                         nil
+                       elsif q_str == last_query
+                         cached_parsed
+                       else
+                         last_query = q_str
+                         cached_parsed = begin
+                           QueryParser.parse(q_str)
+                         rescue ArgumentError
+                           nil
+                         end
+                       end
+                     end
+
+            if parsed.nil?
+              vb.append(false)
+              next
+            end
+
+            if parsed.matches_text?(text, analyzer)
               val_ptr[i >> 3] |= (1_u8 << (i & 7))
             end
             vb.append(true)

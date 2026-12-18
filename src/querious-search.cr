@@ -1,5 +1,6 @@
 require "querious-engine"
 require "./querious/search/analyzer"
+require "./querious/search/query"
 require "./querious/search/segment"
 require "./querious/search/inverted_index"
 require "./querious/search/search_functions"
