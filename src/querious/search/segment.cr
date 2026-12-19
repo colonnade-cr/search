@@ -171,6 +171,181 @@ module Querious
         )
       end
 
+      # Low-allocation streaming builder for monotonic unique `doc_id`s (e.g. cold
+      # storage table flushes). Stores postings in flat per-term primitive arrays
+      # and interns each distinct term `String` exactly once across the segment.
+      class Builder
+        @analyzer : Analyzer
+        @k1 : Float64
+        @b : Float64
+        @include_positions : Bool
+        @max_terms : Int64?
+        @terms = [] of String
+        @term_dict = Hash(Bytes, Int32).new
+        @term_doc_ids = [] of Array(Int64)
+        @term_tfs = [] of Array(Int32)
+        @term_pos_starts = [] of Array(Int32)
+        @term_positions = [] of Array(Int32)
+        @doc_ids : Array(Int64)
+        @doc_lengths : Array(Int32)
+        @total_doc_length = 0_i64
+        @last_doc_id = Int64::MIN
+        @has_last = false
+        @doc_pairs = Array({Int32, Int32}).new(32)
+
+        def initialize(
+          @analyzer : Analyzer = Analyzer.new,
+          @k1 : Float64 = 1.2,
+          @b : Float64 = 0.75,
+          @include_positions : Bool = true,
+          @max_terms : Int64? = nil,
+          initial_docs : Int32 = 64,
+        )
+          @doc_ids = Array(Int64).new(initial_docs)
+          @doc_lengths = Array(Int32).new(initial_docs)
+        end
+
+        def empty? : Bool
+          @doc_ids.empty?
+        end
+
+        def add_bytes(doc_id : Int64, text : Bytes) : Nil
+          if @has_last && doc_id <= @last_doc_id
+            raise ArgumentError.new("InvertedIndexSegment::Builder requires strictly increasing doc_ids (got #{doc_id} after #{@last_doc_id})")
+          end
+          @has_last = true
+          @last_doc_id = doc_id
+
+          @doc_pairs.clear
+          doc_len = 0
+          @analyzer.each_analyzed_term_bytes(text) do |term_bytes, pos|
+            doc_len += 1
+            tid = @term_dict[term_bytes]?
+            if tid.nil?
+              if (mt = @max_terms) && @terms.size.to_i64 >= mt
+                next
+              end
+              owned = String.new(term_bytes)
+              tid = @terms.size
+              @terms << owned
+              @term_dict[owned.to_slice] = tid
+              @term_doc_ids << [] of Int64
+              @term_tfs << [] of Int32
+              if @include_positions
+                @term_pos_starts << [] of Int32
+                @term_positions << [] of Int32
+              end
+            end
+            @doc_pairs << {tid, pos}
+          end
+
+          @doc_ids << doc_id
+          @doc_lengths << doc_len
+          @total_doc_length += doc_len.to_i64
+
+          n = @doc_pairs.size
+          return if n == 0
+
+          # Sort pairs by (tid, pos) in-place (insertion sort for small docs: zero allocs)
+          if n > 1
+            if n <= 32
+              ptr = @doc_pairs.to_unsafe
+              i = 1
+              while i < n
+                key = ptr[i]
+                j = i - 1
+                while j >= 0 && (ptr[j][0] > key[0] || (ptr[j][0] == key[0] && ptr[j][1] > key[1]))
+                  ptr[j + 1] = ptr[j]
+                  j -= 1
+                end
+                ptr[j + 1] = key
+                i += 1
+              end
+            else
+              @doc_pairs.sort! do |a, b|
+                c = a[0] <=> b[0]
+                c == 0 ? (a[1] <=> b[1]) : c
+              end
+            end
+          end
+
+          # Emit one posting per unique tid in this document
+          ptr = @doc_pairs.to_unsafe
+          i = 0
+          while i < n
+            tid = ptr[i][0]
+            j = i + 1
+            while j < n && ptr[j][0] == tid
+              j += 1
+            end
+            tf = j - i
+            @term_doc_ids[tid] << doc_id
+            @term_tfs[tid] << tf
+            if @include_positions
+              pbuf = @term_positions[tid]
+              @term_pos_starts[tid] << pbuf.size
+              k = i
+              while k < j
+                pbuf << ptr[k][1]
+                k += 1
+              end
+            end
+            i = j
+          end
+        end
+
+        def finish : InvertedIndexSegment
+          n_terms = @terms.size
+          order = Array(Int32).new(n_terms) { |i| i }
+          order.sort! { |a, b| @terms[a] <=> @terms[b] }
+
+          sorted_terms = Array(String).new(n_terms) { |i| @terms[order[i]] }
+          total_postings = 0
+          total_positions = 0
+          order.each do |tid|
+            total_postings += @term_doc_ids[tid].size
+            total_positions += @term_positions[tid].size if @include_positions
+          end
+
+          term_posting_starts = Array(Int32).new(n_terms + 1)
+          posting_doc_ids = Array(Int64).new(total_postings)
+          posting_tfs = Array(Int32).new(total_postings)
+          posting_pos_starts = @include_positions ? Array(Int32).new(total_postings + 1) : [] of Int32
+          posting_positions = @include_positions ? Array(Int32).new(total_positions) : [] of Int32
+
+          order.each do |tid|
+            term_posting_starts << posting_doc_ids.size
+            dids = @term_doc_ids[tid]
+            tfs = @term_tfs[tid]
+            dids.each { |d| posting_doc_ids << d }
+            tfs.each { |tf| posting_tfs << tf }
+            if @include_positions
+              base = posting_positions.size
+              @term_pos_starts[tid].each { |ps| posting_pos_starts << (base + ps) }
+              @term_positions[tid].each { |p| posting_positions << p }
+            end
+          end
+          term_posting_starts << posting_doc_ids.size
+          posting_pos_starts << posting_positions.size if @include_positions
+
+          InvertedIndexSegment.from_flat(
+            sorted_terms,
+            term_posting_starts,
+            posting_doc_ids,
+            posting_tfs,
+            posting_pos_starts,
+            posting_positions,
+            @doc_ids,
+            @doc_lengths,
+            @total_doc_length,
+            @analyzer,
+            @k1,
+            @b,
+            @include_positions,
+          )
+        end
+      end
+
       # Builds an immutable `InvertedIndexSegment` from an enumerable of `{doc_id, text}` pairs.
       def self.build(
         docs : Enumerable({Int64, String}),

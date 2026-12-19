@@ -179,7 +179,7 @@ module Querious
       # when non-ASCII bytes are encountered.
       def each_analyzed_term_bytes(text : String, & : Bytes, Int32 ->) : Nil
         if text.ascii_only?
-          each_analyzed_ascii_bytes(text) { |b, pos| yield b, pos }
+          each_analyzed_ascii_ptr(text.to_unsafe, text.bytesize) { |b, pos| yield b, pos }
         else
           each_raw_token_unicode(text) do |raw, pos|
             next if raw.size < @min_token_length
@@ -190,13 +190,32 @@ module Querious
         end
       end
 
-      # Zero-allocation ASCII fast path: scans `text.to_slice` in a single pass,
+      # Zero-allocation overload operating directly on UTF-8 `Bytes` (avoids
+      # allocating a `String` per row when indexing columnar `Utf8ViewArray`s).
+      def each_analyzed_term_bytes(bytes : Bytes, & : Bytes, Int32 ->) : Nil
+        ptr = bytes.to_unsafe
+        slen = bytes.size
+        ascii = true
+        i = 0
+        while i < slen
+          if (ptr[i] & 0x80_u8) != 0_u8
+            ascii = false
+            break
+          end
+          i += 1
+        end
+        if ascii
+          each_analyzed_ascii_ptr(ptr, slen) { |b, pos| yield b, pos }
+        else
+          each_analyzed_term_bytes(String.new(bytes)) { |b, pos| yield b, pos }
+        end
+      end
+
+      # Zero-allocation ASCII fast path: scans raw bytes in a single pass,
       # lowercasing into a stack buffer, filtering stop words without allocating,
       # and stemming in-place.
       @[AlwaysInline]
-      private def each_analyzed_ascii_bytes(text : String, & : Bytes, Int32 ->) : Nil
-        src = text.to_unsafe
-        slen = text.bytesize
+      private def each_analyzed_ascii_ptr(src : Pointer(UInt8), slen : Int32, & : Bytes, Int32 ->) : Nil
         stack_buf = uninitialized UInt8[256]
         heap_buf : Bytes? = nil
         buf_ptr = stack_buf.to_unsafe
