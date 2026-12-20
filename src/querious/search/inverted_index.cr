@@ -23,27 +23,35 @@ module Querious
       # When `tf == 1` (the common case), `pos_or_off` stores the single position
       # directly without touching `extra_positions`.
       private class TermPostingList
-        getter idocs : Array(Int32)
-        getter tfs : Array(Int32)
-        getter pos_or_off : Array(Int32)
+        INITIAL_CAP = 16
+
+        getter idocs_ptr : Pointer(Int32)
+        getter tfs_ptr : Pointer(Int32)
+        getter pos_ptr : Pointer(Int32)
+        getter len : Int32 = 0
         getter extra_positions : Array(Int32)
         property live_count : Int32 = 0
         getter total_positions : Int32 = 0
         property max_tf : Int32 = 0
         property min_dl : Int32 = Int32::MAX
 
+        @cap : Int32 = INITIAL_CAP
+
         def initialize
-          @idocs = Array(Int32).new(4)
-          @tfs = Array(Int32).new(4)
-          @pos_or_off = Array(Int32).new(4)
+          @idocs_ptr = Pointer(Int32).malloc(INITIAL_CAP)
+          @tfs_ptr = Pointer(Int32).malloc(INITIAL_CAP)
+          @pos_ptr = Pointer(Int32).malloc(INITIAL_CAP)
           @extra_positions = [] of Int32
         end
 
         @[AlwaysInline]
         def append_one(idoc : Int32, pos : Int32, doc_len : Int32) : Nil
-          @idocs << idoc
-          @tfs << 1
-          @pos_or_off << pos
+          grow if @len == @cap
+          idx = @len
+          @idocs_ptr[idx] = idoc
+          @tfs_ptr[idx] = 1
+          @pos_ptr[idx] = pos
+          @len = idx + 1
           @live_count += 1
           @total_positions += 1
           @max_tf = 1 if @max_tf < 1
@@ -52,9 +60,12 @@ module Querious
 
         @[AlwaysInline]
         def begin_multi(idoc : Int32, tf : Int32, doc_len : Int32) : Nil
-          @idocs << idoc
-          @tfs << tf
-          @pos_or_off << @extra_positions.size
+          grow if @len == @cap
+          idx = @len
+          @idocs_ptr[idx] = idoc
+          @tfs_ptr[idx] = tf
+          @pos_ptr[idx] = @extra_positions.size
+          @len = idx + 1
           @live_count += 1
           @total_positions += tf
           @max_tf = tf if tf > @max_tf
@@ -66,11 +77,20 @@ module Querious
           @extra_positions << pos
         end
 
+        @[NoInline]
+        private def grow : Nil
+          new_cap = @cap << 1
+          @idocs_ptr = @idocs_ptr.realloc(new_cap)
+          @tfs_ptr = @tfs_ptr.realloc(new_cap)
+          @pos_ptr = @pos_ptr.realloc(new_cap)
+          @cap = new_cap
+        end
+
         @[AlwaysInline]
         def find_idoc_index(idoc : Int32) : Int32
-          ptr = @idocs.to_unsafe
+          ptr = @idocs_ptr
           lo = 0
-          hi = @idocs.size - 1
+          hi = @len - 1
           while lo <= hi
             mid = lo + ((hi - lo) >> 1)
             v = ptr[mid]
@@ -87,11 +107,11 @@ module Querious
 
         @[AlwaysInline]
         def has_position_at?(posting_idx : Int32, target : Int32) : Bool
-          tf = @tfs.to_unsafe[posting_idx]
+          tf = @tfs_ptr[posting_idx]
           if tf == 1
-            return @pos_or_off.to_unsafe[posting_idx] == target
+            return @pos_ptr[posting_idx] == target
           end
-          ps = @pos_or_off.to_unsafe[posting_idx]
+          ps = @pos_ptr[posting_idx]
           pptr = @extra_positions.to_unsafe
           lo = ps
           hi = ps + tf - 1
@@ -292,6 +312,16 @@ module Querious
       @score_cur_epoch : UInt32 = 0_u32
       @touched_idocs : Array(Int32)
       @top_heap : Array({Int64, Float64})
+      @scratch_tids : Array(Int32)
+      @scratch_phrase_tids : Array(Int32)
+      @scratch_phrase_pos : Array(Int32)
+      @wand_cursors : Array(WandCursor)
+      @wand_order : Array(Int32)
+
+      # Lazily-maintained lexicographically sorted term IDs for O(log V) prefix search
+      @sorted_term_ids : Array(Int32)
+      @sorted_terms_dirty : Bool = true
+      @max_doc_len : Int32 = 0
 
       def initialize(
         @analyzer : Analyzer = Analyzer.new,
@@ -300,12 +330,12 @@ module Querious
         @max_terms : Int64? = nil,
         @max_docs : Int64? = nil,
       )
-        @terms = Array(String).new(128)
-        @term_lists = Array(TermPostingList).new(128)
-        @term_active = Array(Bool).new(128)
-        @term_hashes = Array(UInt64).new(128)
-        @term_buckets = Array(Int32).new(256, 0)
-        @term_mask = 255
+        @terms = Array(String).new(256)
+        @term_lists = Array(TermPostingList).new(256)
+        @term_active = Array(Bool).new(256)
+        @term_hashes = Array(UInt64).new(256)
+        @term_buckets = Array(Int32).new(512, 0)
+        @term_mask = 511
 
         @raw_cache_keys = Array(Bytes).new(256)
         @raw_cache_tids = Array(Int32).new(256)
@@ -314,17 +344,17 @@ module Querious
         @raw_cache_mask = 511
 
         @doc_id_to_idoc = DocIdMap.new(512)
-        @idoc_to_doc_id = Array(Int64).new(256)
-        @idoc_lengths = Array(Int32).new(256)
-        @idoc_deleted = Array(Bool).new(256)
-        @idoc_term_starts = Array(Int32).new(256)
-        @idoc_term_counts = Array(Int32).new(256)
-        @doc_term_pool = Array(Int32).new(2048)
+        @idoc_to_doc_id = Array(Int64).new(512)
+        @idoc_lengths = Array(Int32).new(512)
+        @idoc_deleted = Array(Bool).new(512)
+        @idoc_term_starts = Array(Int32).new(512)
+        @idoc_term_counts = Array(Int32).new(512)
+        @doc_term_pool = Array(Int32).new(4096)
 
         @stored_fields = {} of Int64 => Hash(String, String)
 
-        @add_term_epoch = Array(UInt32).new(128)
-        @add_term_slot = Array(Int32).new(128)
+        @add_term_epoch = Array(UInt32).new(256)
+        @add_term_slot = Array(Int32).new(256)
         @add_unique_tids = Array(Int32).new(64)
         @add_tfs = Array(Int32).new(64)
         @add_pos_head = Array(Int32).new(64)
@@ -332,10 +362,16 @@ module Querious
         @add_tok_pos = Array(Int32).new(64)
         @add_tok_next = Array(Int32).new(64)
 
-        @score_epoch = Array(UInt32).new(256)
-        @score_vals = Array(Float64).new(256)
-        @touched_idocs = Array(Int32).new(256)
+        @score_epoch = Array(UInt32).new(512)
+        @score_vals = Array(Float64).new(512)
+        @touched_idocs = Array(Int32).new(512)
         @top_heap = Array({Int64, Float64}).new(32)
+        @scratch_tids = Array(Int32).new(32)
+        @scratch_phrase_tids = Array(Int32).new(16)
+        @scratch_phrase_pos = Array(Int32).new(16)
+        @wand_cursors = Array(WandCursor).new(16)
+        @wand_order = Array(Int32).new(16)
+        @sorted_term_ids = Array(Int32).new(256)
       end
 
       def dropped_terms_count : Int64
@@ -387,13 +423,13 @@ module Querious
           return nil if tid < 0
           plist = @term_lists[tid]
           out = Hash(Int64, Posting).new(initial_capacity: plist.live_count)
-          idocs = plist.idocs.to_unsafe
-          tfs = plist.tfs.to_unsafe
-          poff = plist.pos_or_off.to_unsafe
+          idocs = plist.idocs_ptr
+          tfs = plist.tfs_ptr
+          poff = plist.pos_ptr
           epos = plist.extra_positions.to_unsafe
           del = @idoc_deleted.to_unsafe
           dids = @idoc_to_doc_id.to_unsafe
-          n = plist.idocs.size
+          n = plist.len
           i = 0
           while i < n
             idoc = idocs[i]
@@ -519,11 +555,11 @@ module Querious
             term_posting_starts << posting_doc_ids.size
 
             pl = @term_lists[tid]
-            p_idocs = pl.idocs.to_unsafe
-            p_tfs = pl.tfs.to_unsafe
-            p_poff = pl.pos_or_off.to_unsafe
+            p_idocs = pl.idocs_ptr
+            p_tfs = pl.tfs_ptr
+            p_poff = pl.pos_ptr
             p_epos = pl.extra_positions.to_unsafe
-            plen = pl.idocs.size
+            plen = pl.len
 
             if fast_sorted && no_del
               pi = 0
@@ -669,13 +705,24 @@ module Querious
           if text.ascii_only?
             min_len = @analyzer.min_token_length
             do_stem = @analyzer.stem?
-            @analyzer.each_raw_ascii_token_bytes(text) do |raw_bytes, pos|
-              tid = resolve_raw_ascii_token(raw_bytes, min_len, do_stem, tcap)
-              next if tid == -2 # stopword or below min_token_length
-              doc_len += 1
-              next if tid < 0 # dropped by max_terms
+            if !@analyzer.remove_stopwords? && !do_stem
+              @analyzer.each_raw_ascii_token_bytes(text) do |raw_bytes, pos|
+                next if raw_bytes.size < min_len
+                doc_len += 1
+                tid = get_or_insert_term_id(raw_bytes, tcap)
+                next if tid < 0
 
-              record_doc_token(tid, pos, epoch)
+                record_doc_token(tid, pos, epoch)
+              end
+            else
+              @analyzer.each_raw_ascii_token_bytes(text) do |raw_bytes, pos|
+                tid = resolve_raw_ascii_token(raw_bytes, min_len, do_stem, tcap)
+                next if tid == -2 # stopword or below min_token_length
+                doc_len += 1
+                next if tid < 0 # dropped by max_terms
+
+                record_doc_token(tid, pos, epoch)
+              end
             end
           else
             @analyzer.each_analyzed_term_bytes(text) do |term_bytes, pos|
@@ -694,6 +741,7 @@ module Querious
           end
           @last_doc_id = doc_id
           @max_doc_id = doc_id if idoc == 0 || doc_id > @max_doc_id
+          @max_doc_len = doc_len if doc_len > @max_doc_len
 
           @doc_id_to_idoc[doc_id] = idoc
           @idoc_to_doc_id << doc_id
@@ -969,11 +1017,11 @@ module Querious
             if @term_active[ti]
               old_pl = @term_lists[ti]
               comp_pl = TermPostingList.new
-              p_idocs = old_pl.idocs.to_unsafe
-              p_tfs = old_pl.tfs.to_unsafe
-              p_poff = old_pl.pos_or_off.to_unsafe
+              p_idocs = old_pl.idocs_ptr
+              p_tfs = old_pl.tfs_ptr
+              p_poff = old_pl.pos_ptr
               p_epos = old_pl.extra_positions.to_unsafe
-              plen = old_pl.idocs.size
+              plen = old_pl.len
 
               pi = 0
               while pi < plen
@@ -1069,6 +1117,10 @@ module Querious
           @docs_sorted = docs_sorted
           @last_doc_id = last_did
           @max_doc_id = max_did
+          @sorted_terms_dirty = true
+          max_dl = 0
+          new_idoc_lengths.each { |dl| max_dl = dl if dl > max_dl }
+          @max_doc_len = max_dl
         end
       end
 
@@ -1088,7 +1140,8 @@ module Querious
         @mutex.synchronize do
           return [] of {Int64, Float64} if @live_doc_count == 0
 
-          tids = Array(Int32).new(8)
+          tids = @scratch_tids
+          tids.clear
           missing = false
           @analyzer.each_analyzed_term_bytes(query) do |term_bytes, _pos|
             tid = lookup_term_id_bytes(term_bytes)
@@ -1176,8 +1229,10 @@ module Querious
         slop : Int32,
         corpus_stats : CorpusStats?,
       ) : Array({Int64, Float64})
-        phrase_tids = Array(Int32).new(8)
-        phrase_positions = Array(Int32).new(8)
+        phrase_tids = @scratch_phrase_tids
+        phrase_positions = @scratch_phrase_pos
+        phrase_tids.clear
+        phrase_positions.clear
         missing = false
 
         @analyzer.each_analyzed_term_bytes(phrase) do |term_bytes, pos|
@@ -1192,12 +1247,23 @@ module Querious
 
         return [] of {Int64, Float64} if missing || phrase_tids.empty?
 
-        if phrase_tids.size == 1
+        pcount = phrase_tids.size
+        if pcount == 1
           return search_disjunctive_tids(phrase_tids, limit, corpus_stats)
         end
 
+        # Zero-allocation register fast path for 2-term exact phrases (most common case)
+        if pcount == 2 && slop == 0
+          return search_phrase_2_exact(
+            phrase_tids.to_unsafe[0],
+            phrase_tids.to_unsafe[1],
+            phrase_positions.to_unsafe[1] - phrase_positions.to_unsafe[0],
+            limit,
+            corpus_stats,
+          )
+        end
+
         first_pos = phrase_positions[0]
-        pcount = phrase_tids.size
         lists = Array(TermPostingList).new(pcount) { |i| @term_lists[phrase_tids[i]] }
         rel_offsets = Array(Int32).new(pcount) { |i| phrase_positions[i] - first_pos }
 
@@ -1205,7 +1271,7 @@ module Querious
         smallest_idx = 0
         i = 1
         while i < pcount
-          if lists[i].idocs.size < lists[smallest_idx].idocs.size
+          if lists[i].len < lists[smallest_idx].len
             smallest_idx = i
           end
           i += 1
@@ -1243,8 +1309,8 @@ module Querious
         roffs = rel_offsets.to_unsafe
 
         driver = lists[smallest_idx]
-        d_idocs = driver.idocs.to_unsafe
-        d_len = driver.idocs.size
+        d_idocs = driver.idocs_ptr
+        d_len = driver.len
 
         heap = @top_heap
         heap.clear
@@ -1264,8 +1330,8 @@ module Querious
               fptr[li] = di - 1
             else
               pl = lptr[li]
-              arr = pl.idocs.to_unsafe
-              alen = pl.idocs.size
+              arr = pl.idocs_ptr
+              alen = pl.len
               cur = cptr[li]
               # Gallop forward if far behind
               if cur < alen && arr[cur] < idoc
@@ -1301,11 +1367,11 @@ module Querious
           matched = if slop == 0
                       pl0 = lptr[0]
                       p0_idx = fptr[0]
-                      tf0 = pl0.tfs.to_unsafe[p0_idx]
+                      tf0 = pl0.tfs_ptr[p0_idx]
 
                       found = false
                       if tf0 == 1
-                        start_pos = pl0.pos_or_off.to_unsafe[p0_idx]
+                        start_pos = pl0.pos_ptr[p0_idx]
                         all_aligned = true
                         li = 1
                         while li < pcount
@@ -1317,7 +1383,7 @@ module Querious
                         end
                         found = all_aligned
                       else
-                        ps0 = pl0.pos_or_off.to_unsafe[p0_idx]
+                        ps0 = pl0.pos_ptr[p0_idx]
                         pos0_ptr = pl0.extra_positions.to_unsafe
                         k = 0
                         while k < tf0
@@ -1346,12 +1412,12 @@ module Querious
                       while li < pcount
                         pl = lptr[li]
                         pidx = fptr[li]
-                        tf = pl.tfs.to_unsafe[pidx]
+                        tf = pl.tfs_ptr[pidx]
                         if tf == 1
-                          single_storage[li] = pl.pos_or_off.to_unsafe[pidx]
+                          single_storage[li] = pl.pos_ptr[pidx]
                           pos_lists << Slice.new(single_storage.to_unsafe + li, 1)
                         else
-                          ps = pl.pos_or_off.to_unsafe[pidx]
+                          ps = pl.pos_ptr[pidx]
                           pos_lists << Slice.new(pl.extra_positions.to_unsafe + ps, tf)
                         end
                         li += 1
@@ -1369,7 +1435,7 @@ module Querious
             # Common case: all phrase terms are distinct — we ALREADY have posting indices in fptr!
             li = 0
             while li < pcount
-              tf = lptr[li].tfs.to_unsafe[fptr[li]].to_f64
+              tf = lptr[li].tfs_ptr[fptr[li]].to_f64
               score += u_idfs.to_unsafe[li] * (tf * k1_plus_1) / (tf + k1_dl)
               li += 1
             end
@@ -1379,7 +1445,7 @@ module Querious
             while ui < ulen
               pidx = u_lists.to_unsafe[ui].find_idoc_index(idoc)
               if pidx >= 0
-                tf = u_lists.to_unsafe[ui].tfs.to_unsafe[pidx].to_f64
+                tf = u_lists.to_unsafe[ui].tfs_ptr[pidx].to_f64
                 score += u_idfs.to_unsafe[ui] * (tf * k1_plus_1) / (tf + k1_dl)
               end
               ui += 1
@@ -1393,6 +1459,221 @@ module Querious
         top_k_finish(heap)
       end
 
+      private def search_phrase_2_exact(
+        tid0 : Int32,
+        tid1 : Int32,
+        rel_off : Int32,
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+      ) : Array({Int64, Float64})
+        pl0 = @term_lists.to_unsafe[tid0]
+        pl1 = @term_lists.to_unsafe[tid1]
+        len0 = pl0.len
+        len1 = pl1.len
+        return [] of {Int64, Float64} if len0 == 0 || len1 == 0
+
+        n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
+        avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @live_doc_count.to_f64)
+        df0 = corpus_stats ? (corpus_stats.df[@terms[tid0]]? || pl0.live_count.to_i64) : pl0.live_count.to_i64
+        idf0_k1p1 = compute_idf(n, df0) * (@k1 + 1.0)
+        same_tid = (tid0 == tid1)
+        idf1_k1p1 = if same_tid
+                      0.0
+                    else
+                      df1 = corpus_stats ? (corpus_stats.df[@terms[tid1]]? || pl1.live_count.to_i64) : pl1.live_count.to_i64
+                      compute_idf(n, df1) * (@k1 + 1.0)
+                    end
+
+        one_minus_b = 1.0 - @b
+        b_over_avgdl = avgdl > 0.0 ? (@b / avgdl) : 0.0
+        k1 = @k1
+
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
+
+        # Drive from shorter posting list
+        if len0 <= len1
+          drv_idocs = pl0.idocs_ptr
+          drv_len = len0
+          oth_idocs = pl1.idocs_ptr
+          oth_len = len1
+          swapped = false
+        else
+          drv_idocs = pl1.idocs_ptr
+          drv_len = len1
+          oth_idocs = pl0.idocs_ptr
+          oth_len = len0
+          swapped = true
+        end
+
+        tfs0 = pl0.tfs_ptr
+        pos0 = pl0.pos_ptr
+        tfs1 = pl1.tfs_ptr
+        pos1 = pl1.pos_ptr
+
+        heap = @top_heap
+        heap.clear
+        min_score = -Float64::INFINITY
+
+        cur = 0
+        di = 0
+        while di < drv_len
+          idoc = drv_idocs[di]
+          drv_idx = di
+          di += 1
+          next unless no_del || !del[idoc]
+
+          if cur < oth_len && oth_idocs[cur] < idoc
+            step = 1
+            while cur + step < oth_len && oth_idocs[cur + step] < idoc
+              cur += step
+              step <<= 1
+            end
+            lo = cur
+            hi = Math.min(cur + step, oth_len - 1)
+            while lo <= hi
+              mid = lo + ((hi - lo) >> 1)
+              if oth_idocs[mid] < idoc
+                lo = mid + 1
+              else
+                hi = mid - 1
+              end
+            end
+            cur = lo
+          end
+          break if cur >= oth_len
+          next if oth_idocs[cur] != idoc
+
+          p0_idx = swapped ? cur : drv_idx
+          p1_idx = swapped ? drv_idx : cur
+
+          tf0 = tfs0[p0_idx]
+          tf1 = tfs1[p1_idx]
+          matched = if tf0 == 1 && tf1 == 1
+                      pos0[p0_idx] + rel_off == pos1[p1_idx]
+                    elsif tf0 == 1
+                      pl1.has_position_at?(p1_idx, pos0[p0_idx] + rel_off)
+                    else
+                      ps0 = pos0[p0_idx]
+                      ep0 = pl0.extra_positions.to_unsafe
+                      found = false
+                      k = 0
+                      while k < tf0
+                        if pl1.has_position_at?(p1_idx, ep0[ps0 + k] + rel_off)
+                          found = true
+                          break
+                        end
+                        k += 1
+                      end
+                      found
+                    end
+          next unless matched
+
+          dl = dlens_all[idoc]
+          k1_dl = avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1
+          tf0_f = tf0.to_f64
+          score = (idf0_k1p1 * tf0_f) / (tf0_f + k1_dl)
+          unless same_tid
+            tf1_f = tf1.to_f64
+            score += (idf1_k1p1 * tf1_f) / (tf1_f + k1_dl)
+          end
+          if heap.size < limit || score >= min_score
+            min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+          end
+        end
+
+        top_k_finish(heap)
+      end
+
+      @[AlwaysInline]
+      private def ensure_sorted_terms! : Nil
+        return unless @sorted_terms_dirty
+        rebuild_sorted_terms!
+      end
+
+      @[NoInline]
+      private def rebuild_sorted_terms! : Nil
+        tn = @terms.size
+        @sorted_term_ids.clear
+        i = 0
+        while i < tn
+          @sorted_term_ids << i
+          i += 1
+        end
+        tptr = @terms.to_unsafe
+        @sorted_term_ids.sort! { |a, b| tptr[a] <=> tptr[b] }
+        @sorted_terms_dirty = false
+      end
+
+      @[AlwaysInline]
+      private def term_starts_with_bytes?(term : String, pfx_ptr : Pointer(UInt8), pfx_len : Int32) : Bool
+        return false if term.bytesize < pfx_len
+        pfx_len == 0 || term.to_unsafe.memcmp(pfx_ptr, pfx_len) == 0
+      end
+
+      @[AlwaysInline]
+      private def compare_term_to_bytes(term : String, pfx_ptr : Pointer(UInt8), pfx_len : Int32) : Int32
+        tlen = term.bytesize
+        min_len = tlen < pfx_len ? tlen : pfx_len
+        if min_len > 0
+          c = term.to_unsafe.memcmp(pfx_ptr, min_len)
+          return c if c != 0
+        end
+        tlen <=> pfx_len
+      end
+
+      private def collect_prefix_tids_unlocked(prefix : String, out_tids : Array(Int32)) : Nil
+        out_tids.clear
+        ensure_sorted_terms!
+        sids = @sorted_term_ids.to_unsafe
+        sn = @sorted_term_ids.size
+        return if sn == 0
+
+        tptr = @terms.to_unsafe
+        aptr = @term_active.to_unsafe
+        prefix_count = 0
+
+        @analyzer.each_normalized_prefix_bytes(prefix) do |pfx|
+          pfx_ptr = pfx.to_unsafe
+          pfx_len = pfx.size
+          next if pfx_len == 0
+
+          # Binary search for first term >= pfx
+          lo = 0
+          hi = sn
+          while lo < hi
+            mid = lo + ((hi - lo) >> 1)
+            if compare_term_to_bytes(tptr[sids[mid]], pfx_ptr, pfx_len) < 0
+              lo = mid + 1
+            else
+              hi = mid
+            end
+          end
+
+          idx = lo
+          if prefix_count == 0
+            while idx < sn
+              tid = sids[idx]
+              break unless term_starts_with_bytes?(tptr[tid], pfx_ptr, pfx_len)
+              out_tids << tid if aptr[tid]
+              idx += 1
+            end
+          else
+            while idx < sn
+              tid = sids[idx]
+              break unless term_starts_with_bytes?(tptr[tid], pfx_ptr, pfx_len)
+              if aptr[tid] && !out_tids.includes?(tid)
+                out_tids << tid
+              end
+              idx += 1
+            end
+          end
+          prefix_count += 1
+        end
+      end
+
       # Prefix search matching all indexed terms starting with each normalized
       # prefix token, ranked by BM25.
       def search_prefix(
@@ -1401,25 +1682,12 @@ module Querious
         corpus_stats : CorpusStats? = nil,
       ) : Array({Int64, Float64})
         return [] of {Int64, Float64} if limit <= 0
-        prefixes = @analyzer.normalize_prefixes(prefix).uniq
-        return [] of {Int64, Float64} if prefixes.empty?
 
         @mutex.synchronize do
           return [] of {Int64, Float64} if @live_doc_count == 0
 
-          matched_tids = [] of Int32
-          tn = @terms.size
-          i = 0
-          while i < tn
-            if @term_active[i]
-              term = @terms[i]
-              if prefixes.any? { |p| term.starts_with?(p) }
-                matched_tids << i
-              end
-            end
-            i += 1
-          end
-
+          matched_tids = @scratch_tids
+          collect_prefix_tids_unlocked(prefix, matched_tids)
           return [] of {Int64, Float64} if matched_tids.empty?
           search_disjunctive_tids(matched_tids, limit, corpus_stats)
         end
@@ -1503,10 +1771,33 @@ module Querious
         dids_all = @idoc_to_doc_id.to_unsafe
         dlens_all = @idoc_lengths.to_unsafe
 
+        # Precompute small stack lookup table for doc_len normalization (eliminates FP div for tf == 1)
+        dl_limit = @max_doc_len < 127 ? @max_doc_len : 127
+        k1_dl_tbl = uninitialized Float64[128]
+        inv_tf1_tbl = uninitialized Float64[128]
+        if avgdl > 0.0
+          d = 0
+          while d <= dl_limit
+            v = k1 * (one_minus_b + b_over_avgdl * d.to_f64)
+            k1_dl_tbl[d] = v
+            inv_tf1_tbl[d] = 1.0 / (1.0 + v)
+            d += 1
+          end
+        else
+          d = 0
+          while d <= dl_limit
+            k1_dl_tbl[d] = k1
+            inv_tf1_tbl[d] = 1.0 / (1.0 + k1)
+            d += 1
+          end
+        end
+        k1_dl_ptr = k1_dl_tbl.to_unsafe
+        inv_tf1_ptr = inv_tf1_tbl.to_unsafe
+
         # Single-term fast path: skip score accumulator array completely!
         if tids.size == 1
-          tid = tids[0]
-          pl = @term_lists[tid]
+          tid = tids.to_unsafe[0]
+          pl = @term_lists.to_unsafe[tid]
           df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
           idf = compute_idf(n, df)
           idf_k1p1 = idf * k1_plus_1
@@ -1514,37 +1805,305 @@ module Querious
           heap = @top_heap
           heap.clear
           min_score = -Float64::INFINITY
-          idocs = pl.idocs.to_unsafe
-          tfs = pl.tfs.to_unsafe
-          plen = pl.idocs.size
-          i = 0
-          while i < plen
-            idoc = idocs[i]
-            tf = tfs[i].to_f64
-            i += 1
-            next unless no_del || !del[idoc]
-            dl = dlens_all[idoc]
-            dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
-            score = (idf_k1p1 * tf) / (tf + k1 * dl_norm)
-            min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+          idocs = pl.idocs_ptr
+          tfs = pl.tfs_ptr
+          plen = pl.len
+          if no_del && pl.max_tf == 1 && @max_doc_len <= 127
+            i = 0
+            while i < plen
+              idoc = idocs[i]
+              i += 1
+              score = idf_k1p1 * inv_tf1_ptr[dlens_all[idoc]]
+              if heap.size < limit || score >= min_score
+                min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+              end
+            end
+          elsif no_del && @max_doc_len <= 127
+            i = 0
+            while i < plen
+              idoc = idocs[i]
+              tf_i = tfs[i]
+              i += 1
+              dl = dlens_all[idoc]
+              score = if tf_i == 1
+                        idf_k1p1 * inv_tf1_ptr[dl]
+                      else
+                        tf = tf_i.to_f64
+                        (idf_k1p1 * tf) / (tf + k1_dl_ptr[dl])
+                      end
+              if heap.size < limit || score >= min_score
+                min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+              end
+            end
+          else
+            i = 0
+            while i < plen
+              idoc = idocs[i]
+              tf_i = tfs[i]
+              i += 1
+              next unless no_del || !del[idoc]
+              dl = dlens_all[idoc]
+              score = if tf_i == 1 && dl <= dl_limit
+                        idf_k1p1 * inv_tf1_ptr[dl]
+                      else
+                        tf = tf_i.to_f64
+                        k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
+                        (idf_k1p1 * tf) / (tf + k1_dl)
+                      end
+              if heap.size < limit || score >= min_score
+                min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+              end
+            end
           end
           return top_k_finish(heap)
         end
 
-        # WAND (Weak-AND) early termination for multi-term top-k disjunctive BM25 queries
-        if use_wand && tids.size >= 2
-          return search_disjunctive_wand_tids(
-            tids, limit, corpus_stats, n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1
+        # 2-term zero-allocation register WAND fast path
+        if use_wand && tids.size == 2
+          return search_disjunctive_wand_2(
+            tids.to_unsafe[0], tids.to_unsafe[1], limit, corpus_stats,
+            n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1,
+            dl_limit, k1_dl_ptr, inv_tf1_ptr
           )
         end
 
+        # For multi-term queries (e.g. prefix expansions with 3..100+ terms),
+        # sequential TAAT avoids O(M) cursor-sorting overhead and random memory
+        # accesses when total postings are moderate; use fast index-based WAND
+        # for very large posting volumes.
+        if use_wand && tids.size >= 3
+          total_postings = 0
+          tcnt = tids.size
+          tids_ptr = tids.to_unsafe
+          lists_ptr = @term_lists.to_unsafe
+          ti = 0
+          while ti < tcnt
+            total_postings += lists_ptr[tids_ptr[ti]].len
+            ti += 1
+          end
+          if total_postings > 65_536
+            return search_disjunctive_wand_tids(
+              tids, limit, corpus_stats, n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1,
+              dl_limit, k1_dl_ptr, inv_tf1_ptr
+            )
+          end
+        end
+
         search_disjunctive_exhaustive_tids(
-          tids, limit, corpus_stats, n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1
+          tids, limit, corpus_stats, n, avgdl, one_minus_b, b_over_avgdl, k1, k1_plus_1,
+          dl_limit, k1_dl_ptr, inv_tf1_ptr
         )
       end
 
+      # Zero-allocation 2-term exact WAND keeping both cursors in registers.
+      private def search_disjunctive_wand_2(
+        tid0 : Int32,
+        tid1 : Int32,
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+        n : Int64,
+        avgdl : Float64,
+        one_minus_b : Float64,
+        b_over_avgdl : Float64,
+        k1 : Float64,
+        k1_plus_1 : Float64,
+        dl_limit : Int32,
+        k1_dl_ptr : Pointer(Float64),
+        inv_tf1_ptr : Pointer(Float64),
+      ) : Array({Int64, Float64})
+        pl0 = @term_lists.to_unsafe[tid0]
+        pl1 = @term_lists.to_unsafe[tid1]
+        has0 = pl0.len > 0 && pl0.live_count > 0
+        has1 = pl1.len > 0 && pl1.live_count > 0
+        return [] of {Int64, Float64} unless has0 || has1
+
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
+
+        heap = @top_heap
+        heap.clear
+        min_score = -Float64::INFINITY
+
+        if !has0 || !has1
+          tid = has0 ? tid0 : tid1
+          pl = has0 ? pl0 : pl1
+          df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
+          idf_k1p1 = compute_idf(n, df) * k1_plus_1
+          idocs = pl.idocs_ptr
+          tfs = pl.tfs_ptr
+          plen = pl.len
+          i = 0
+          while i < plen
+            idoc = idocs[i]
+            tf_i = tfs[i]
+            i += 1
+            next unless no_del || !del[idoc]
+            dl = dlens_all[idoc]
+            sc = if tf_i == 1 && dl <= dl_limit
+                   idf_k1p1 * inv_tf1_ptr[dl]
+                 else
+                   tf = tf_i.to_f64
+                   k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
+                   (idf_k1p1 * tf) / (tf + k1_dl)
+                 end
+            if heap.size < limit || sc >= min_score
+              min_score = top_k_push(heap, limit, dids_all[idoc], sc, min_score)
+            end
+          end
+          return top_k_finish(heap)
+        end
+
+        df0 = corpus_stats ? (corpus_stats.df[@terms[tid0]]? || pl0.live_count.to_i64) : pl0.live_count.to_i64
+        idf0 = compute_idf(n, df0)
+        idf0_k1p1 = idf0 * k1_plus_1
+        mtf0 = pl0.max_tf.to_f64
+        mdl0 = pl0.min_dl == Int32::MAX ? 0.0 : pl0.min_dl.to_f64
+        ub0 = idf0 > 0.0 ? (idf0_k1p1 * mtf0) / (mtf0 + k1 * (avgdl > 0.0 ? (one_minus_b + b_over_avgdl * mdl0) : 1.0)) : 0.0
+
+        df1 = corpus_stats ? (corpus_stats.df[@terms[tid1]]? || pl1.live_count.to_i64) : pl1.live_count.to_i64
+        idf1 = compute_idf(n, df1)
+        idf1_k1p1 = idf1 * k1_plus_1
+        mtf1 = pl1.max_tf.to_f64
+        mdl1 = pl1.min_dl == Int32::MAX ? 0.0 : pl1.min_dl.to_f64
+        ub1 = idf1 > 0.0 ? (idf1_k1p1 * mtf1) / (mtf1 + k1 * (avgdl > 0.0 ? (one_minus_b + b_over_avgdl * mdl1) : 1.0)) : 0.0
+
+        c0 = WandCursor.new(pl0.idocs_ptr, pl0.tfs_ptr, pl0.len, idf0_k1p1, ub0, 0)
+        c1 = WandCursor.new(pl1.idocs_ptr, pl1.tfs_ptr, pl1.len, idf1_k1p1, ub1, 1)
+        if c0.cur_idoc > c1.cur_idoc
+          c0, c1 = c1, c0
+        end
+
+        both_ub = c0.ub + c1.ub
+
+        loop do
+          full = heap.size == limit
+          threshold = full ? min_score - 1e-12 : -Float64::INFINITY
+          break if full && both_ub < threshold
+
+          d0 = c0.cur_idoc
+          d1 = c1.cur_idoc
+
+          if d0 == d1
+            if no_del || !del[d0]
+              dl = dlens_all[d0]
+              tf0_i = c0.tfs[c0.pos]
+              tf1_i = c1.tfs[c1.pos]
+              score = if tf0_i == 1 && tf1_i == 1 && dl <= dl_limit
+                        (c0.idf_k1p1 + c1.idf_k1p1) * inv_tf1_ptr[dl]
+                      else
+                        k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
+                        tf0 = tf0_i.to_f64
+                        tf1 = tf1_i.to_f64
+                        (c0.idf_k1p1 * tf0) / (tf0 + k1_dl) + (c1.idf_k1p1 * tf1) / (tf1 + k1_dl)
+                      end
+              if !full || score >= min_score
+                min_score = top_k_push(heap, limit, dids_all[d0], score, min_score)
+              end
+            end
+
+            ok0 = c0.advance_one
+            ok1 = c1.advance_one
+            if ok0 && ok1
+              if c0.cur_idoc > c1.cur_idoc
+                c0, c1 = c1, c0
+              end
+            elsif ok0 || ok1
+              rem = ok0 ? c0 : c1
+              drain_single_wand_cursor(rem, heap, limit, min_score, no_del, del, dids_all, dlens_all, avgdl, one_minus_b, b_over_avgdl, k1, dl_limit, k1_dl_ptr, inv_tf1_ptr)
+              break
+            else
+              break
+            end
+          elsif !full || c0.ub >= threshold
+            if no_del || !del[d0]
+              dl = dlens_all[d0]
+              tf0_i = c0.tfs[c0.pos]
+              score = if tf0_i == 1 && dl <= dl_limit
+                        c0.idf_k1p1 * inv_tf1_ptr[dl]
+                      else
+                        k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
+                        tf0 = tf0_i.to_f64
+                        (c0.idf_k1p1 * tf0) / (tf0 + k1_dl)
+                      end
+              if !full || score >= min_score
+                min_score = top_k_push(heap, limit, dids_all[d0], score, min_score)
+              end
+            end
+
+            if c0.advance_one
+              if c0.cur_idoc > c1.cur_idoc
+                c0, c1 = c1, c0
+              end
+            else
+              drain_single_wand_cursor(c1, heap, limit, min_score, no_del, del, dids_all, dlens_all, avgdl, one_minus_b, b_over_avgdl, k1, dl_limit, k1_dl_ptr, inv_tf1_ptr)
+              break
+            end
+          else
+            # c0 alone cannot beat threshold; gallop c0 to >= c1.cur_idoc
+            if c0.advance_to(d1)
+              if c0.cur_idoc > c1.cur_idoc
+                c0, c1 = c1, c0
+              end
+            else
+              drain_single_wand_cursor(c1, heap, limit, min_score, no_del, del, dids_all, dlens_all, avgdl, one_minus_b, b_over_avgdl, k1, dl_limit, k1_dl_ptr, inv_tf1_ptr)
+              break
+            end
+          end
+        end
+
+        top_k_finish(heap)
+      end
+
+      @[AlwaysInline]
+      private def drain_single_wand_cursor(
+        c : WandCursor,
+        heap : Array({Int64, Float64}),
+        limit : Int32,
+        min_score : Float64,
+        no_del : Bool,
+        del : Pointer(Bool),
+        dids_all : Pointer(Int64),
+        dlens_all : Pointer(Int32),
+        avgdl : Float64,
+        one_minus_b : Float64,
+        b_over_avgdl : Float64,
+        k1 : Float64,
+        dl_limit : Int32,
+        k1_dl_ptr : Pointer(Float64),
+        inv_tf1_ptr : Pointer(Float64),
+      ) : Nil
+        return if heap.size == limit && c.ub < min_score - 1e-12
+        pos = c.pos
+        len = c.len
+        idocs = c.idocs
+        tfs = c.tfs
+        idf_k1p1 = c.idf_k1p1
+        ub = c.ub
+        while pos < len
+          break if heap.size == limit && ub < min_score - 1e-12
+          idoc = idocs[pos]
+          tf_i = tfs[pos]
+          pos += 1
+          next unless no_del || !del[idoc]
+          dl = dlens_all[idoc]
+          score = if tf_i == 1 && dl <= dl_limit
+                    idf_k1p1 * inv_tf1_ptr[dl]
+                  else
+                    k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
+                    tf = tf_i.to_f64
+                    (idf_k1p1 * tf) / (tf + k1_dl)
+                  end
+          if heap.size < limit || score >= min_score
+            min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+          end
+        end
+      end
+
       # Exact WAND (Broder et al. 2003) top-k disjunctive BM25 traversal with
-      # per-posting-list `max_tf` / `min_dl` upper bounds and galloping skips.
+      # index-based incremental cursor ordering (zero 48-byte struct copies) and
+      # per-posting-list `max_tf` / `min_dl` upper bounds + galloping skips.
       private def search_disjunctive_wand_tids(
         tids : Array(Int32),
         limit : Int32,
@@ -1555,14 +2114,20 @@ module Querious
         b_over_avgdl : Float64,
         k1 : Float64,
         k1_plus_1 : Float64,
+        dl_limit : Int32,
+        k1_dl_ptr : Pointer(Float64),
+        inv_tf1_ptr : Pointer(Float64),
       ) : Array({Int64, Float64})
         tcnt = tids.size
-        cursors = Array(WandCursor).new(tcnt)
+        cursors = @wand_cursors
+        order = @wand_order
+        cursors.clear
+        order.clear
         ti = 0
         while ti < tcnt
           tid = tids.to_unsafe[ti]
-          pl = @term_lists[tid]
-          if pl.idocs.size > 0 && pl.live_count > 0
+          pl = @term_lists.to_unsafe[tid]
+          if pl.len > 0 && pl.live_count > 0
             df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
             idf = compute_idf(n, df)
             idf_k1p1 = idf * k1_plus_1
@@ -1570,7 +2135,9 @@ module Querious
             min_dl = pl.min_dl == Int32::MAX ? 0.0 : pl.min_dl.to_f64
             min_dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * min_dl) : 1.0
             ub = idf > 0.0 ? (idf_k1p1 * max_tf) / (max_tf + k1 * min_dl_norm) : 0.0
-            cursors << WandCursor.new(pl.idocs.to_unsafe, pl.tfs.to_unsafe, pl.idocs.size, idf_k1p1, ub, ti)
+            idx = cursors.size
+            cursors << WandCursor.new(pl.idocs_ptr, pl.tfs_ptr, pl.len, idf_k1p1, ub, ti)
+            order << idx
           end
           ti += 1
         end
@@ -1579,8 +2146,8 @@ module Querious
         return [] of {Int64, Float64} if active == 0
 
         cptr = cursors.to_unsafe
-        # Initial insertion sort by cur_idoc ascending
-        sort_wand_cursors(cptr, active)
+        optr = order.to_unsafe
+        sort_wand_order(cptr, optr, active)
 
         del = @idoc_deleted.to_unsafe
         no_del = !@has_deletions
@@ -1599,77 +2166,104 @@ module Querious
           sum_ub = 0.0
           p = 0
           while p < active
-            sum_ub += cptr[p].ub
+            sum_ub += cptr[optr[p]].ub
             break if !full || sum_ub >= threshold
             p += 1
           end
           break if p >= active # Early termination: no remaining doc can enter top-k!
 
-          pivot = cptr[p].cur_idoc
+          pivot = cptr[optr[p]].cur_idoc
           # Extend p to include all cursors currently positioned at `pivot`
-          while p + 1 < active && cptr[p + 1].cur_idoc == pivot
+          while p + 1 < active && cptr[optr[p + 1]].cur_idoc == pivot
             p += 1
           end
 
-          if cptr[0].cur_idoc == pivot
+          if cptr[optr[0]].cur_idoc == pivot
             # All cursors 0..p are at `pivot`: evaluate exact BM25 score for `pivot`
             if no_del || !del[pivot]
               dl = dlens_all[pivot]
-              dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
-              k1_dl = k1 * dl_norm
+              k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
               score = 0.0
               j = 0
               while j <= p
-                tf = cptr[j].tfs[cptr[j].pos].to_f64
-                score += (cptr[j].idf_k1p1 * tf) / (tf + k1_dl)
+                ci = optr[j]
+                tf_i = cptr[ci].tfs[cptr[ci].pos]
+                if tf_i == 1 && dl <= dl_limit
+                  score += cptr[ci].idf_k1p1 * inv_tf1_ptr[dl]
+                else
+                  tf = tf_i.to_f64
+                  score += (cptr[ci].idf_k1p1 * tf) / (tf + k1_dl)
+                end
                 j += 1
               end
-              min_score = top_k_push(heap, limit, dids_all[pivot], score, min_score)
+              if !full || score >= min_score
+                min_score = top_k_push(heap, limit, dids_all[pivot], score, min_score)
+              end
             end
 
             # Advance all cursors 0..p by one posting and compact exhausted cursors
-            write_idx = 0
-            j = 0
-            while j <= p
-              c = cptr[j]
-              if c.advance_one
-                cptr[write_idx] = c
-                write_idx += 1
+            if p == 0
+              ci0 = optr[0]
+              c0 = cptr[ci0]
+              if c0.advance_one
+                cptr[ci0] = c0
+                bubble_wand_order_forward(cptr, optr, 0, active)
+              else
+                k = 0
+                while k + 1 < active
+                  optr[k] = optr[k + 1]
+                  k += 1
+                end
+                active -= 1
               end
-              j += 1
-            end
-            # Shift remaining cursors p+1...active down if any cursor exhausted
-            if write_idx <= p
-              k = p + 1
-              while k < active
-                cptr[write_idx] = cptr[k]
-                write_idx += 1
-                k += 1
+            else
+              write_idx = 0
+              j = 0
+              while j <= p
+                ci = optr[j]
+                c = cptr[ci]
+                if c.advance_one
+                  cptr[ci] = c
+                  optr[write_idx] = ci
+                  write_idx += 1
+                end
+                j += 1
               end
-              active = write_idx
+              moved = write_idx
+              if write_idx <= p
+                k = p + 1
+                while k < active
+                  optr[write_idx] = optr[k]
+                  write_idx += 1
+                  k += 1
+                end
+                active = write_idx
+              end
+              sort_wand_order(cptr, optr, active) if moved > 0
             end
-            sort_wand_cursors(cptr, active)
           else
-            # Advance the cursor in 0...p with largest upper bound (or 0) to >= pivot
+            # Advance the cursor in 0...p with largest upper bound to >= pivot
             pick = 0
-            best_ub = cptr[0].ub
+            best_ub = cptr[optr[0]].ub
             j = 1
-            while j < p && cptr[j].cur_idoc < pivot
-              if cptr[j].ub > best_ub
-                best_ub = cptr[j].ub
+            while j < p && cptr[optr[j]].cur_idoc < pivot
+              u = cptr[optr[j]].ub
+              if u > best_ub
+                best_ub = u
                 pick = j
               end
               j += 1
             end
-            c = cptr[pick]
+            ci = optr[pick]
+            c = cptr[ci]
             if c.advance_to(pivot)
-              cptr[pick] = c
-              sort_wand_cursors(cptr, active)
+              cptr[ci] = c
+              bubble_wand_order_forward(cptr, optr, pick, active)
             else
               # Exhausted: remove `pick`
               k = pick
               while k + 1 < active
-                cptr[k] = cptr[k + 1]
+                optr[k] = optr[k + 1]
                 k += 1
               end
               active -= 1
@@ -1681,18 +2275,37 @@ module Querious
       end
 
       @[AlwaysInline]
-      private def sort_wand_cursors(cptr : Pointer(WandCursor), n : Int32) : Nil
+      private def bubble_wand_order_forward(cptr : Pointer(WandCursor), optr : Pointer(Int32), idx : Int32, n : Int32) : Nil
+        ci = optr[idx]
+        kd = cptr[ci].cur_idoc
+        ko = cptr[ci].term_ord
+        j = idx + 1
+        while j < n
+          nj = optr[j]
+          nd = cptr[nj].cur_idoc
+          break if nd > kd || (nd == kd && cptr[nj].term_ord > ko)
+          optr[j - 1] = nj
+          j += 1
+        end
+        optr[j - 1] = ci
+      end
+
+      @[AlwaysInline]
+      private def sort_wand_order(cptr : Pointer(WandCursor), optr : Pointer(Int32), n : Int32) : Nil
         i = 1
         while i < n
-          key = cptr[i]
-          kd = key.cur_idoc
-          ko = key.term_ord
+          ci = optr[i]
+          kd = cptr[ci].cur_idoc
+          ko = cptr[ci].term_ord
           j = i - 1
-          while j >= 0 && (cptr[j].cur_idoc > kd || (cptr[j].cur_idoc == kd && cptr[j].term_ord > ko))
-            cptr[j + 1] = cptr[j]
+          while j >= 0
+            cj = optr[j]
+            cd = cptr[cj].cur_idoc
+            break unless cd > kd || (cd == kd && cptr[cj].term_ord > ko)
+            optr[j + 1] = cj
             j -= 1
           end
-          cptr[j + 1] = key
+          optr[j + 1] = ci
           i += 1
         end
       end
@@ -1707,6 +2320,9 @@ module Querious
         b_over_avgdl : Float64,
         k1 : Float64,
         k1_plus_1 : Float64,
+        dl_limit : Int32,
+        k1_dl_ptr : Pointer(Float64),
+        inv_tf1_ptr : Pointer(Float64),
       ) : Array({Int64, Float64})
         del = @idoc_deleted.to_unsafe
         no_del = !@has_deletions
@@ -1722,53 +2338,111 @@ module Querious
         epoch = @score_cur_epoch
         se_ptr = @score_epoch.to_unsafe
         sv_ptr = @score_vals.to_unsafe
-        touched = @touched_idocs
-        touched.clear
 
-        ti = 0
+        # Pre-size @touched_idocs to >= @idoc_to_doc_id.size so inner loop writes directly via pointer (zero resize checks!)
+        max_idocs = @idoc_to_doc_id.size
+        if @touched_idocs.size < max_idocs
+          @touched_idocs = Array(Int32).new(max_idocs, 0)
+        end
+        tptr = @touched_idocs.to_unsafe
+        tlen = 0
+
+        all_dl_in_table = @max_doc_len <= dl_limit
+        lists_ptr = @term_lists.to_unsafe
+        tids_ptr = tids.to_unsafe
         tcnt = tids.size
+        ti = 0
         while ti < tcnt
-          tid = tids.to_unsafe[ti]
-          pl = @term_lists[tid]
-          df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
-          idf = compute_idf(n, df)
-          idf_k1p1 = idf * k1_plus_1
+          tid = tids_ptr[ti]
+          pl = lists_ptr[tid]
+          plen = pl.len
+          if plen > 0 && pl.live_count > 0
+            df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
+            idf = compute_idf(n, df)
+            idf_k1p1 = idf * k1_plus_1
 
-          idocs = pl.idocs.to_unsafe
-          tfs = pl.tfs.to_unsafe
-          plen = pl.idocs.size
-          i = 0
-          while i < plen
-            idoc = idocs[i]
-            tf = tfs[i].to_f64
-            i += 1
-            next unless no_del || !del[idoc]
-            dl = dlens_all[idoc]
-            dl_norm = avgdl > 0.0 ? (one_minus_b + b_over_avgdl * dl.to_f64) : 1.0
-            term_score = (idf_k1p1 * tf) / (tf + k1 * dl_norm)
-            if se_ptr[idoc] == epoch
-              sv_ptr[idoc] += term_score
+            idocs = pl.idocs_ptr
+            if no_del && pl.max_tf == 1 && all_dl_in_table
+              i = 0
+              while i < plen
+                idoc = idocs[i]
+                i += 1
+                term_score = idf_k1p1 * inv_tf1_ptr[dlens_all[idoc]]
+                if se_ptr[idoc] == epoch
+                  sv_ptr[idoc] += term_score
+                else
+                  se_ptr[idoc] = epoch
+                  sv_ptr[idoc] = term_score
+                  tptr[tlen] = idoc
+                  tlen += 1
+                end
+              end
+            elsif no_del && all_dl_in_table
+              tfs = pl.tfs_ptr
+              i = 0
+              while i < plen
+                idoc = idocs[i]
+                tf_i = tfs[i]
+                i += 1
+                dl = dlens_all[idoc]
+                term_score = if tf_i == 1
+                               idf_k1p1 * inv_tf1_ptr[dl]
+                             else
+                               tf = tf_i.to_f64
+                               (idf_k1p1 * tf) / (tf + k1_dl_ptr[dl])
+                             end
+                if se_ptr[idoc] == epoch
+                  sv_ptr[idoc] += term_score
+                else
+                  se_ptr[idoc] = epoch
+                  sv_ptr[idoc] = term_score
+                  tptr[tlen] = idoc
+                  tlen += 1
+                end
+              end
             else
-              se_ptr[idoc] = epoch
-              sv_ptr[idoc] = term_score
-              touched << idoc
+              tfs = pl.tfs_ptr
+              i = 0
+              while i < plen
+                idoc = idocs[i]
+                tf_i = tfs[i]
+                i += 1
+                next unless no_del || !del[idoc]
+                dl = dlens_all[idoc]
+                term_score = if tf_i == 1 && dl <= dl_limit
+                               idf_k1p1 * inv_tf1_ptr[dl]
+                             else
+                               tf = tf_i.to_f64
+                               k1_dl = dl <= dl_limit ? k1_dl_ptr[dl] : (avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1)
+                               (idf_k1p1 * tf) / (tf + k1_dl)
+                             end
+                if se_ptr[idoc] == epoch
+                  sv_ptr[idoc] += term_score
+                else
+                  se_ptr[idoc] = epoch
+                  sv_ptr[idoc] = term_score
+                  tptr[tlen] = idoc
+                  tlen += 1
+                end
+              end
             end
           end
           ti += 1
         end
 
-        return [] of {Int64, Float64} if touched.empty?
+        return [] of {Int64, Float64} if tlen == 0
 
         heap = @top_heap
         heap.clear
         min_score = -Float64::INFINITY
-        tptr = touched.to_unsafe
-        tlen = touched.size
         i = 0
         while i < tlen
           idoc = tptr[i]
-          min_score = top_k_push(heap, limit, dids_all[idoc], sv_ptr[idoc], min_score)
+          sc = sv_ptr[idoc]
           i += 1
+          if heap.size < limit || sc >= min_score
+            min_score = top_k_push(heap, limit, dids_all[idoc], sc, min_score)
+          end
         end
         top_k_finish(heap)
       end
@@ -1809,16 +2483,11 @@ module Querious
                 hits.each { |did, sc| h[did] = sc }
                 h
               when PrefixQuery
-                prefixes = @analyzer.normalize_prefixes(query.prefix).uniq
-                if prefixes.empty?
+                matched_tids = [] of Int32
+                collect_prefix_tids_unlocked(query.prefix, matched_tids)
+                if matched_tids.empty?
                   {} of Int64 => Float64
                 else
-                  matched_tids = [] of Int32
-                  @terms.size.times do |i|
-                    if @term_active[i] && prefixes.any? { |p| @terms[i].starts_with?(p) }
-                      matched_tids << i
-                    end
-                  end
                   score_tids_map(matched_tids, corpus_stats)
                 end
               when WildcardQuery
@@ -1963,9 +2632,9 @@ module Querious
           df = corpus_stats ? (corpus_stats.df[@terms[tid]]? || pl.live_count.to_i64) : pl.live_count.to_i64
           idf = compute_idf(n, df)
           idf_k1p1 = idf * k1_plus_1
-          idocs = pl.idocs.to_unsafe
-          tfs = pl.tfs.to_unsafe
-          plen = pl.idocs.size
+          idocs = pl.idocs_ptr
+          tfs = pl.tfs_ptr
+          plen = pl.len
           i = 0
           while i < plen
             idoc = idocs[i]
@@ -1993,10 +2662,14 @@ module Querious
           return search_disjunctive_tids(tids, limit, corpus_stats)
         end
 
+        if tcnt == 2
+          return search_conjunctive_2(tids.to_unsafe[0], tids.to_unsafe[1], limit, corpus_stats)
+        end
+
         # Sort terms by ascending posting list length so smallest list drives galloping intersection
         lists = Array(TermPostingList).new(tcnt) { |i| @term_lists[tids[i]] }
         order = Array(Int32).new(tcnt) { |i| i }
-        order.sort! { |a, b| lists[a].idocs.size <=> lists[b].idocs.size }
+        order.sort! { |a, b| lists[a].len <=> lists[b].len }
 
         sorted_lists = Array(TermPostingList).new(tcnt) { |i| lists[order[i]] }
         n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
@@ -2024,9 +2697,9 @@ module Querious
         cptr = cursors.to_unsafe
 
         driver = sorted_lists[0]
-        d_idocs = driver.idocs.to_unsafe
-        d_tfs = driver.tfs.to_unsafe
-        d_len = driver.idocs.size
+        d_idocs = driver.idocs_ptr
+        d_tfs = driver.tfs_ptr
+        d_len = driver.len
 
         heap = @top_heap
         heap.clear
@@ -2043,8 +2716,8 @@ module Querious
           li = 1
           while li < tcnt
             pl = lptr[li]
-            arr = pl.idocs.to_unsafe
-            alen = pl.idocs.size
+            arr = pl.idocs_ptr
+            alen = pl.len
             cur = cptr[li]
             if cur < alen && arr[cur] < idoc
               step = 1
@@ -2080,12 +2753,102 @@ module Querious
           score = idf_ptr[0] * (tf0 * k1_plus_1) / (tf0 + k1_dl)
           li = 1
           while li < tcnt
-            tfi = lptr[li].tfs.to_unsafe[cptr[li]].to_f64
+            tfi = lptr[li].tfs_ptr[cptr[li]].to_f64
             score += idf_ptr[li] * (tfi * k1_plus_1) / (tfi + k1_dl)
             li += 1
           end
 
           min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+        end
+
+        top_k_finish(heap)
+      end
+
+      # Zero-allocation 2-term conjunctive (AND) register fast path.
+      private def search_conjunctive_2(
+        tid0 : Int32,
+        tid1 : Int32,
+        limit : Int32,
+        corpus_stats : CorpusStats?,
+      ) : Array({Int64, Float64})
+        pl0 = @term_lists.to_unsafe[tid0]
+        pl1 = @term_lists.to_unsafe[tid1]
+        if pl0.len > pl1.len
+          tid0, tid1 = tid1, tid0
+          pl0, pl1 = pl1, pl0
+        end
+        d_len = pl0.len
+        o_len = pl1.len
+        return [] of {Int64, Float64} if d_len == 0 || o_len == 0
+
+        n = corpus_stats ? corpus_stats.doc_count : @live_doc_count.to_i64
+        avgdl = corpus_stats ? corpus_stats.avgdl : (@total_doc_length.to_f64 / @live_doc_count.to_f64)
+        one_minus_b = 1.0 - @b
+        b_over_avgdl = avgdl > 0.0 ? (@b / avgdl) : 0.0
+        k1 = @k1
+        k1_plus_1 = k1 + 1.0
+
+        df0 = corpus_stats ? (corpus_stats.df[@terms[tid0]]? || pl0.live_count.to_i64) : pl0.live_count.to_i64
+        df1 = corpus_stats ? (corpus_stats.df[@terms[tid1]]? || pl1.live_count.to_i64) : pl1.live_count.to_i64
+        idf0_k1p1 = compute_idf(n, df0) * k1_plus_1
+        idf1_k1p1 = compute_idf(n, df1) * k1_plus_1
+
+        del = @idoc_deleted.to_unsafe
+        no_del = !@has_deletions
+        dids_all = @idoc_to_doc_id.to_unsafe
+        dlens_all = @idoc_lengths.to_unsafe
+
+        d_idocs = pl0.idocs_ptr
+        d_tfs = pl0.tfs_ptr
+        o_idocs = pl1.idocs_ptr
+        o_tfs = pl1.tfs_ptr
+
+        heap = @top_heap
+        heap.clear
+        min_score = -Float64::INFINITY
+
+        cur = 0
+        di = 0
+        while di < d_len
+          idoc = d_idocs[di]
+          tf0_i = d_tfs[di]
+          di += 1
+          next unless no_del || !del[idoc]
+
+          if cur < o_len && o_idocs[cur] < idoc
+            step = 1
+            while cur + step < o_len && o_idocs[cur + step] < idoc
+              cur += step
+              step <<= 1
+            end
+            lo = cur
+            hi = Math.min(cur + step, o_len - 1)
+            while lo <= hi
+              mid = lo + ((hi - lo) >> 1)
+              if o_idocs[mid] < idoc
+                lo = mid + 1
+              else
+                hi = mid - 1
+              end
+            end
+            cur = lo
+          end
+          break if cur >= o_len
+          next if o_idocs[cur] != idoc
+
+          tf1_i = o_tfs[cur]
+          dl = dlens_all[idoc]
+          k1_dl = avgdl > 0.0 ? k1 * (one_minus_b + b_over_avgdl * dl.to_f64) : k1
+          score = if tf0_i == 1 && tf1_i == 1
+                    (idf0_k1p1 + idf1_k1p1) / (1.0 + k1_dl)
+                  else
+                    tf0 = tf0_i.to_f64
+                    tf1 = tf1_i.to_f64
+                    (idf0_k1p1 * tf0) / (tf0 + k1_dl) + (idf1_k1p1 * tf1) / (tf1 + k1_dl)
+                  end
+          if heap.size < limit || score >= min_score
+            min_score = top_k_push(heap, limit, dids_all[idoc], score, min_score)
+          end
         end
 
         top_k_finish(heap)
@@ -2150,6 +2913,7 @@ module Querious
             @add_term_epoch << 0_u32
             @add_term_slot << 0
             @active_term_count += 1
+            @sorted_terms_dirty = true
             bptr[slot] = tid + 1
 
             if @terms.size * 10 >= @term_buckets.size * 6

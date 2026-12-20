@@ -132,38 +132,46 @@ module Querious
         pos = 0
         i = 0
         while i < slen
-          unless ascii_alnum?(src[i])
+          b = src[i]
+          unless ascii_alnum?(b)
             i += 1
             next
           end
 
-          tlen = 0
+          start = i
+          has_upper = false
           while i < slen
             ch = src[i]
-            if ch >= 0x61_u8 && ch <= 0x7A_u8
-              lower = ch
+            if (ch >= 0x61_u8 && ch <= 0x7A_u8) || (ch >= 0x30_u8 && ch <= 0x39_u8)
+              i += 1
             elsif ch >= 0x41_u8 && ch <= 0x5A_u8
-              lower = ch | 0x20_u8
-            elsif ch >= 0x30_u8 && ch <= 0x39_u8
-              lower = ch
+              has_upper = true
+              i += 1
             else
               break
             end
+          end
 
-            if tlen >= buf_cap
+          tlen = i - start
+          if !has_upper
+            yield Slice.new(src + start, tlen), pos
+          else
+            if tlen > buf_cap
               new_cap = buf_cap * 2
+              new_cap = tlen if new_cap < tlen
               nb = Bytes.new(new_cap)
-              nb.to_unsafe.copy_from(buf_ptr, tlen)
               heap_buf = nb
               buf_ptr = nb.to_unsafe
               buf_cap = new_cap
             end
-            buf_ptr[tlen] = lower
-            tlen += 1
-            i += 1
+            j = 0
+            while j < tlen
+              c = src[start + j]
+              buf_ptr[j] = (c >= 0x41_u8 && c <= 0x5A_u8) ? (c | 0x20_u8) : c
+              j += 1
+            end
+            yield Slice.new(buf_ptr, tlen), pos
           end
-
-          yield Slice.new(buf_ptr, tlen), pos
           pos += 1
         end
       end
@@ -236,42 +244,55 @@ module Querious
             next
           end
 
-          # Scan alphanumeric token while lowercasing directly into buffer
-          tlen = 0
+          # Scan alphanumeric token; avoid copying when already lowercase and not stemming
+          start = i
+          has_upper = false
           while i < slen
             ch = src[i]
-            if ch >= 0x61_u8 && ch <= 0x7A_u8 # 'a'..'z'
-              lower = ch
-            elsif ch >= 0x41_u8 && ch <= 0x5A_u8 # 'A'..'Z'
-              lower = ch | 0x20_u8
-            elsif ch >= 0x30_u8 && ch <= 0x39_u8 # '0'..'9'
-              lower = ch
+            if (ch >= 0x61_u8 && ch <= 0x7A_u8) || (ch >= 0x30_u8 && ch <= 0x39_u8)
+              i += 1
+            elsif ch >= 0x41_u8 && ch <= 0x5A_u8
+              has_upper = true
+              i += 1
             else
               break
             end
-
-            if tlen >= buf_cap
-              new_cap = buf_cap * 2
-              nb = Bytes.new(new_cap)
-              nb.to_unsafe.copy_from(buf_ptr, tlen)
-              heap_buf = nb
-              buf_ptr = nb.to_unsafe
-              buf_cap = new_cap
-            end
-            buf_ptr[tlen] = lower
-            tlen += 1
-            i += 1
           end
 
+          tlen = i - start
           tok_pos = pos
           pos += 1
 
           next if tlen < min_len
-          next if rem_sw && sw.includes_bytes?(buf_ptr, tlen)
 
-          final_len = do_stem ? stem_bytes_in_place(buf_ptr, tlen) : tlen
-          if final_len > 0
-            yield Slice.new(buf_ptr, final_len), tok_pos
+          if !has_upper && !do_stem
+            tok_ptr = src + start
+            next if rem_sw && sw.includes_bytes?(tok_ptr, tlen)
+            yield Slice.new(tok_ptr, tlen), tok_pos
+          else
+            if tlen > buf_cap
+              new_cap = buf_cap * 2
+              new_cap = tlen if new_cap < tlen
+              nb = Bytes.new(new_cap)
+              heap_buf = nb
+              buf_ptr = nb.to_unsafe
+              buf_cap = new_cap
+            end
+            if has_upper
+              j = 0
+              while j < tlen
+                c = src[start + j]
+                buf_ptr[j] = (c >= 0x41_u8 && c <= 0x5A_u8) ? (c | 0x20_u8) : c
+                j += 1
+              end
+            else
+              buf_ptr.copy_from(src + start, tlen)
+            end
+            next if rem_sw && sw.includes_bytes?(buf_ptr, tlen)
+            final_len = do_stem ? stem_bytes_in_place(buf_ptr, tlen) : tlen
+            if final_len > 0
+              yield Slice.new(buf_ptr, final_len), tok_pos
+            end
           end
         end
       end
@@ -294,6 +315,62 @@ module Querious
           tokens << {String.new(term_bytes), pos}
         end
         tokens
+      end
+
+      # Zero-allocation iterator yielding normalized lowercased prefix byte slices.
+      protected def each_normalized_prefix_bytes(text : String, & : Bytes ->) : Nil
+        if text.ascii_only?
+          src = text.to_unsafe
+          slen = text.bytesize
+          stack_buf = uninitialized UInt8[256]
+          heap_buf : Bytes? = nil
+          buf_ptr = stack_buf.to_unsafe
+          buf_cap = 256
+          i = 0
+          while i < slen
+            unless ascii_alnum?(src[i])
+              i += 1
+              next
+            end
+            start = i
+            has_upper = false
+            while i < slen
+              ch = src[i]
+              if (ch >= 0x61_u8 && ch <= 0x7A_u8) || (ch >= 0x30_u8 && ch <= 0x39_u8)
+                i += 1
+              elsif ch >= 0x41_u8 && ch <= 0x5A_u8
+                has_upper = true
+                i += 1
+              else
+                break
+              end
+            end
+            tlen = i - start
+            if !has_upper
+              yield Slice.new(src + start, tlen)
+            else
+              if tlen > buf_cap
+                new_cap = buf_cap * 2
+                new_cap = tlen if new_cap < tlen
+                nb = Bytes.new(new_cap)
+                heap_buf = nb
+                buf_ptr = nb.to_unsafe
+                buf_cap = new_cap
+              end
+              j = 0
+              while j < tlen
+                c = src[start + j]
+                buf_ptr[j] = (c >= 0x41_u8 && c <= 0x5A_u8) ? (c | 0x20_u8) : c
+                j += 1
+              end
+              yield Slice.new(buf_ptr, tlen)
+            end
+          end
+        else
+          each_raw_token_unicode(text) do |raw, _pos|
+            yield raw.to_slice unless raw.empty?
+          end
+        end
       end
 
       # Splits and lowercases `text` into alphanumeric prefix tokens without
