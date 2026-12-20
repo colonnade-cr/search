@@ -37,25 +37,32 @@ module Querious
         end
 
         if max_s - min_s <= slop
-          # Ensure no two phrase slots consume the exact same document position
-          all_distinct = true
+          # Ensure no two phrase slots consume the exact same document position.
+          # When slots `a < b` collide (`p_a == p_b`), advance the colliding slot
+          # with the smaller shifted position rather than an unrelated `min_idx`.
+          collide_idx = -1
           a = 0
-          while a < m && all_distinct
+          while a < m && collide_idx < 0
             pa = pos_lists[a].to_unsafe[cursors[a]]
             b = a + 1
             while b < m
-              if pa == pos_lists[b].to_unsafe[cursors[b]]
-                all_distinct = false
+              pb = pos_lists[b].to_unsafe[cursors[b]]
+              if pa == pb
+                collide_idx = (pb - rel_offsets[b]) <= (pa - rel_offsets[a]) ? b : a
                 break
               end
               b += 1
             end
             a += 1
           end
-          return true if all_distinct
+          return true if collide_idx < 0
+
+          cursors[collide_idx] += 1
+          return false if cursors[collide_idx] >= pos_lists[collide_idx].size
+          next
         end
 
-        # Advance the slot with the smallest shifted position (or if tie, any colliding slot)
+        # Advance the slot with the smallest shifted position
         cursors[min_idx] += 1
         return false if cursors[min_idx] >= pos_lists[min_idx].size
       end

@@ -671,6 +671,15 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
     seg = idx.to_segment
     seg.search_phrase("streaming engine", slop: 2).map(&.[0]).sort.should eq([1_i64, 2_i64, 3_i64])
 
+    # Repeated-term sloppy phrase where a non-colliding slot has the smallest shifted position
+    rep_idx = InvertedIndex.new
+    rep_idx.add_document(1_i64, "beta alpha alpha")
+    rep_idx.add_document(2_i64, "beta alpha alpha alpha")
+    rep_idx.search_phrase("alpha alpha beta", slop: 2).should be_empty
+    rep_idx.search_phrase("alpha alpha beta", slop: 3).map(&.[0]).sort.should eq([1_i64, 2_i64])
+    rep_idx.search_phrase("alpha alpha alpha beta", slop: 4).map(&.[0]).should eq([2_i64])
+    rep_idx.to_segment.search_phrase("alpha alpha beta", slop: 3).map(&.[0]).sort.should eq([1_i64, 2_i64])
+
     # Lucene QueryParser: Boolean AND/OR/NOT/+/-, grouping, phrase+slop, prefix, wildcard, fuzzy, boost
     idx.search_query("crystal AND -distributed").map(&.[0]).should eq([1_i64])
     idx.search_query("(crystal OR rust) AND streaming").map(&.[0]).sort.should eq([1_i64, 2_i64, 3_i64])
