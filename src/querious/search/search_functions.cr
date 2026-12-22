@@ -36,13 +36,13 @@ module Querious
       )
     end
 
-    private def self.read_string(arr : Columnar::ColumnArray, row : Int32) : String?
-      if arr.is_a?(Columnar::ConstantArray)
+    private def self.read_string(arr : Arrow::ColumnArray, row : Int32) : String?
+      if arr.is_a?(Arrow::ConstantArray)
         return read_string(arr.value, 0)
       end
       return nil if arr.null?(row)
       case arr
-      when Columnar::Utf8ViewArray
+      when Arrow::Utf8ViewArray
         String.new(arr.raw_bytes(row))
       else
         raise TypeError.new("Expected Utf8ViewArray, got #{arr.data_type}")
@@ -55,7 +55,7 @@ module Querious
       udf_name : String,
       match_all : Bool,
     ) : Nil
-      session.register_udf(udf_name, Columnar::DataType.boolean) do |args, pool|
+      session.register_udf(udf_name, Arrow::DataType.boolean) do |args, pool|
         unless args.size == 2
           raise ArgumentError.new("#{udf_name} expects 2 arguments (text, query)")
         end
@@ -64,12 +64,12 @@ module Querious
         query_col = args[1]
         len = text_col.length
 
-        words = Columnar::ValidityBitmap.words_for_bits(len)
-        val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+        words = Arrow::ValidityBitmap.words_for_bits(len)
+        val_buf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
         val_ptr = val_buf.data_ptr
-        vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+        vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
 
-        const_query = query_col.is_a?(Columnar::ConstantArray)
+        const_query = query_col.is_a?(Arrow::ConstantArray)
         const_query_str = const_query ? read_string(query_col, 0) : nil
         const_query_terms = const_query_str ? analyzer.tokenize(const_query_str).uniq : nil
 
@@ -127,7 +127,7 @@ module Querious
             vb.append(true)
           end
 
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
+          Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
         rescue ex
           val_buf.release
           vb.release
@@ -140,7 +140,7 @@ module Querious
       session : Session,
       analyzer : Analyzer,
     ) : Nil
-      session.register_udf("fts_query", Columnar::DataType.boolean) do |args, pool|
+      session.register_udf("fts_query", Arrow::DataType.boolean) do |args, pool|
         unless args.size == 2
           raise ArgumentError.new("fts_query expects 2 arguments (text, lucene_query)")
         end
@@ -149,12 +149,12 @@ module Querious
         query_col = args[1]
         len = text_col.length
 
-        words = Columnar::ValidityBitmap.words_for_bits(len)
-        val_buf = Columnar::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
+        words = Arrow::ValidityBitmap.words_for_bits(len)
+        val_buf = Arrow::AlignedBuffer.allocate(words * 8, pool: pool, zero: true)
         val_ptr = val_buf.data_ptr
-        vb = Columnar::ValidityBitmapBuilder.new(len, pool: pool)
+        vb = Arrow::ValidityBitmapBuilder.new(len, pool: pool)
 
-        const_query = query_col.is_a?(Columnar::ConstantArray)
+        const_query = query_col.is_a?(Arrow::ConstantArray)
         const_query_str = const_query ? read_string(query_col, 0) : nil
         const_parsed : Query? = if const_query_str
           begin
@@ -206,7 +206,7 @@ module Querious
             vb.append(true)
           end
 
-          Columnar::BooleanArray.new(Columnar::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
+          Arrow::BooleanArray.new(Arrow::ValidityBitmap.new(val_buf, 0, len), vb.finish, len)
         rescue ex
           val_buf.release
           vb.release
@@ -229,7 +229,7 @@ module Querious
       global_avgdl = avgdl || corpus_stats.try(&.avgdl)
       global_df = df || corpus_stats.try(&.df)
 
-      session.register_udf("bm25_score", Columnar::DataType.float64) do |args, pool|
+      session.register_udf("bm25_score", Arrow::DataType.float64) do |args, pool|
         unless args.size == 2
           raise ArgumentError.new("bm25_score expects 2 arguments (text, query)")
         end
@@ -272,14 +272,14 @@ module Querious
         eff_df = global_df || batch_df
 
         # Pass 2: Score each row using Okapi BM25.
-        const_query = query_col.is_a?(Columnar::ConstantArray)
+        const_query = query_col.is_a?(Arrow::ConstantArray)
         const_query_str = const_query ? read_string(query_col, 0) : nil
         const_query_terms = const_query_str ? analyzer.tokenize(const_query_str).uniq : nil
 
         last_query : String? = nil
         cached_terms : Array(String)? = nil
 
-        builder = Columnar::PrimitiveArrayBuilder(Float64).new(len, pool: pool)
+        builder = Arrow::PrimitiveArrayBuilder(Float64).new(len, pool: pool)
         begin
           len.times do |i|
             tf_map = row_tfs[i]

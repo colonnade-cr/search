@@ -1167,19 +1167,19 @@ module SearchOracleValidator
 
     # 5c. SQL FTS UDFs (fts_match, fts_match_any, fts_query, bm25_score with global CorpusStats)
     #     and FullTextSearchTable joins with 0 leaked MemoryPool bytes
-    pool = Querious::Columnar::MemoryPool.new
+    pool = Arrow::MemoryPool.new
     begin
       stats = oracle.docs.size > 0 ? Querious::Search::CorpusStats.new(oracle.doc_count, oracle.avgdl, oracle.df_map) : nil
       session = Querious::Session.new(runtime_env: Querious::RuntimeEnv.new(memory_pool: pool))
       session.register_search_functions(corpus_stats: stats)
 
-      schema = Querious::Columnar::Schema.new([
-        Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
-        Querious::Columnar::Field.new("body", Querious::Columnar::DataType.utf8_view, nullable: true),
+      schema = Arrow::Schema.new([
+        Arrow::Field.new("id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("body", Arrow::DataType.utf8_view, nullable: true),
       ])
 
       # Split 200 docs into 4 separate batches of 50 rows (+ 1 NULL row) to test multi-batch global BM25
-      batches = [] of Querious::Columnar::RecordBatch
+      batches = [] of Arrow::RecordBatch
       4.times do |b_idx|
         ids_vals = Array(Int64).new(50) { |j| (b_idx * 50 + j).to_i64 }
         body_vals = Array(String?).new(50) { |j| oracle.docs[(b_idx * 50 + j).to_i64].text }
@@ -1187,9 +1187,9 @@ module SearchOracleValidator
           ids_vals << 99999_i64
           body_vals << nil
         end
-        batches << Querious::Columnar::RecordBatch.new(schema, [
-          Querious::Columnar::Int64Array.from_values(ids_vals, pool: pool).as(Querious::Columnar::ColumnArray),
-          Querious::Columnar::Utf8ViewArray.from_nullable(body_vals, pool: pool).as(Querious::Columnar::ColumnArray),
+        batches << Arrow::RecordBatch.new(schema, [
+          Arrow::Int64Array.from_values(ids_vals, pool: pool).as(Arrow::ColumnArray),
+          Arrow::Utf8ViewArray.from_nullable(body_vals, pool: pool).as(Arrow::ColumnArray),
         ])
       end
 
@@ -1214,11 +1214,11 @@ module SearchOracleValidator
         SQL
         begin
           res.each do |rb|
-            id_c = rb["id"].as(Querious::Columnar::Int64Array)
-            all_c = rb["m_all"].as(Querious::Columnar::BooleanArray)
-            any_c = rb["m_any"].as(Querious::Columnar::BooleanArray)
-            lq_c = rb["m_lq"].as(Querious::Columnar::BooleanArray)
-            sc_c = rb["sc"].as(Querious::Columnar::Float64Array)
+            id_c = rb["id"].as(Arrow::Int64Array)
+            all_c = rb["m_all"].as(Arrow::BooleanArray)
+            any_c = rb["m_any"].as(Arrow::BooleanArray)
+            lq_c = rb["m_lq"].as(Arrow::BooleanArray)
+            sc_c = rb["sc"].as(Arrow::Float64Array)
             rb.row_count.times do |r|
               did = id_c[r].not_nil!
               if did == 99999_i64
@@ -1256,8 +1256,8 @@ module SearchOracleValidator
         begin
           got_join = [] of {Int64, Float64}
           joined.each do |rb|
-            ic = rb["doc_id"].as(Querious::Columnar::Int64Array)
-            sc = rb["score"].as(Querious::Columnar::Float64Array)
+            ic = rb["doc_id"].as(Arrow::Int64Array)
+            sc = rb["score"].as(Arrow::Float64Array)
             rb.row_count.times { |r| got_join << {ic[r].not_nil!, sc[r].not_nil!} }
           end
           exp_join = oracle.search_query("(crystal OR rust) AND streaming", limit: 10)

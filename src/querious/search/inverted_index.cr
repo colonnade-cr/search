@@ -1,3 +1,4 @@
+require "sync"
 require "querious-engine"
 require "./analyzer"
 require "./segment"
@@ -257,7 +258,7 @@ module Querious
       getter max_terms : Int64?
       getter max_docs : Int64?
 
-      @mutex = Mutex.new(:reentrant)
+      @mutex = Sync::Mutex.new(:reentrant)
 
       # Zero-allocation Bytes -> term_id open-addressing dictionary
       @terms : Array(String)
@@ -3082,9 +3083,9 @@ module Querious
     class FullTextSearchTable
       include TableProvider
 
-      SCHEMA = Columnar::Schema.new([
-        Columnar::Field.new("doc_id", Columnar::DataType.int64, nullable: false),
-        Columnar::Field.new("score", Columnar::DataType.float64, nullable: false),
+      SCHEMA = Arrow::Schema.new([
+        Arrow::Field.new("doc_id", Arrow::DataType.int64, nullable: false),
+        Arrow::Field.new("score", Arrow::DataType.float64, nullable: false),
       ])
 
       getter index : InvertedIndex
@@ -3102,7 +3103,7 @@ module Querious
         @mode = (match_all && mode.standard?) ? QueryMode::MatchAll : mode
       end
 
-      def schema : Columnar::Schema
+      def schema : Arrow::Schema
         SCHEMA
       end
 
@@ -3126,8 +3127,8 @@ module Querious
       getter query : String
       getter limit : Int32
       getter mode : QueryMode
-      getter full_schema : Columnar::Schema
-      getter schema : Columnar::Schema
+      getter full_schema : Arrow::Schema
+      getter schema : Arrow::Schema
       getter projection : Array(Int32)?
       getter fetch : Int64?
 
@@ -3136,7 +3137,7 @@ module Querious
         @query : String,
         @limit : Int32,
         @mode : QueryMode,
-        @full_schema : Columnar::Schema,
+        @full_schema : Arrow::Schema,
         @projection : Array(Int32)? = nil,
         @fetch : Int64? = nil,
       )
@@ -3184,7 +3185,7 @@ module Querious
       end
 
       private class FullTextSearchStream < RecordBatchStream
-        getter schema : Columnar::Schema
+        getter schema : Arrow::Schema
 
         @index : InvertedIndex
         @query : String
@@ -3192,7 +3193,7 @@ module Querious
         @mode : QueryMode
         @projection : Array(Int32)?
         @fetch : Int64?
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @cancellation : CancellationToken
         @state : Int32 = 0 # 0 = emit batch, 1 = emit watermark, 2 = done
 
@@ -3256,14 +3257,14 @@ module Querious
           end
         end
 
-        private def build_batch(hits : Array({Int64, Float64})) : Columnar::RecordBatch
+        private def build_batch(hits : Array({Int64, Float64})) : Arrow::RecordBatch
           indices = @projection || [0, 1]
-          cols = Array(Columnar::ColumnArray).new(indices.size)
+          cols = Array(Arrow::ColumnArray).new(indices.size)
           begin
             indices.each do |col_idx|
               case col_idx
               when 0
-                builder = Columnar::PrimitiveArrayBuilder(Int64).new(hits.size, pool: @pool)
+                builder = Arrow::PrimitiveArrayBuilder(Int64).new(hits.size, pool: @pool)
                 begin
                   hits.each { |doc_id, _| builder.append(doc_id) }
                   cols << builder.finish
@@ -3272,7 +3273,7 @@ module Querious
                   raise ex
                 end
               when 1
-                builder = Columnar::PrimitiveArrayBuilder(Float64).new(hits.size, pool: @pool)
+                builder = Arrow::PrimitiveArrayBuilder(Float64).new(hits.size, pool: @pool)
                 begin
                   hits.each { |_, score| builder.append(score) }
                   cols << builder.finish
@@ -3284,7 +3285,7 @@ module Querious
                 raise IndexError.new("Invalid projection index #{col_idx} for FullTextSearchTable")
               end
             end
-            Columnar::RecordBatch.new(@schema, cols, physical_row_count: hits.size)
+            Arrow::RecordBatch.new(@schema, cols, physical_row_count: hits.size)
           rescue ex
             cols.each(&.release)
             raise ex

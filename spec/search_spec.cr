@@ -1,7 +1,7 @@
 require "./spec_helper"
 
 include Querious
-include Querious::Columnar
+include Arrow
 include Querious::Search
 
 describe "Querious::Search::Analyzer" do
