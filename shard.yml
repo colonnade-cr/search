@@ -12,6 +12,9 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
+  fulltext:
+    github: algo-cr/fulltext
+    branch: main
   querious-engine:
     github: querious-cr/engine
     branch: main

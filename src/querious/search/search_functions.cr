@@ -1,7 +1,4 @@
 require "querious-engine"
-require "./analyzer"
-require "./query"
-require "./segment"
 
 module Querious
   module Search

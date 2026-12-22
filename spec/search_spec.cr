@@ -516,7 +516,7 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
     tampered = Bytes.new(bytes1.size)
     bytes1.copy_to(tampered)
     tampered[bytes1.size // 2] ^= 0xFF_u8
-    expect_raises(Querious::Error, /CRC32/) do
+    expect_raises(Querious::Search::Error, /CRC32/) do
       InvertedIndexSegment.from_bytes(tampered)
     end
   end
@@ -590,7 +590,7 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
     pkt = Bytes.new(body.size + 4)
     body.copy_to(pkt)
     IO::ByteFormat::LittleEndian.encode(crc, pkt[body.size, 4])
-    expect_raises(Querious::Error, /Corrupted segment/) do
+    expect_raises(Querious::Search::Error, /Corrupted segment/) do
       InvertedIndexSegment.from_bytes(pkt)
     end
   end

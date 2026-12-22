@@ -1035,7 +1035,7 @@ module SearchOracleValidator
       # 4c. CRC32 corruption detection
       tampered = bytes1.dup
       tampered[tampered.size // 2] ^= 0xFF_u8
-      assert_raises(Querious::Error, "segment CRC32 tamper detection") do
+      assert_raises(Querious::Search::Error, "segment CRC32 tamper detection") do
         Querious::Search::InvertedIndexSegment.from_bytes(tampered)
       end
     ensure
