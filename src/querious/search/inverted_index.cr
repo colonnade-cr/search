@@ -14,6 +14,16 @@ module Querious
     # `TableProvider` exposing an `InvertedIndex` search result (`doc_id : Int64`,
     # `score : Float64`) directly as a SQL table so FTS rankings can be joined
     # with analytical tables.
+    #
+    # ```
+    # table = Querious::Search::FullTextSearchTable.new(
+    #   index,
+    #   "streaming query",
+    #   limit: 20,
+    #   mode: Querious::Search::QueryMode::Lucene,
+    # )
+    # session.register_table("search_hits", table)
+    # ```
     class FullTextSearchTable
       include TableProvider
 

@@ -2,6 +2,21 @@ require "fulltext"
 require "querious-engine"
 
 module Querious
+  # Full-text search engine, inverted index, BM25 ranking (re-exported from
+  # `algo-cr/fulltext`), SQL-queryable `FullTextSearchTable`, and vectorized
+  # SQL FTS UDFs (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`).
+  #
+  # ```
+  # require "querious-search"
+  #
+  # index = Querious::Search::InvertedIndex.new
+  # index.add_document(1_i64, "Querious streaming SQL query engine in Crystal")
+  # hits = index.search("streaming query", limit: 5)
+  #
+  # session = Querious::Session.new
+  # session.register_search_functions
+  # session.register_table("hits", Querious::Search::FullTextSearchTable.new(index, "streaming", limit: 10))
+  # ```
   module Search
     alias Error = ::Fulltext::Error
     alias Analyzer = ::Fulltext::Analyzer
@@ -65,7 +80,14 @@ require "./querious/search/search_functions"
 module Querious
   class Session
     # Registers the vectorized full-text search SQL UDFs
-    # (`fts_match`, `fts_match_any`, `bm25_score`).
+    # (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`) on this session.
+    #
+    # ```
+    # session = Querious::Session.new
+    # session.register_search_functions
+    # batches = session.collect(session.sql("SELECT fts_match('streaming sql engine', 'sql engine')"))
+    # batches.each(&.release)
+    # ```
     def register_search_functions(
       analyzer : Search::Analyzer = Search::Analyzer.new,
       k1 : Float64 = 1.2,

@@ -2,12 +2,20 @@ require "querious-engine"
 
 module Querious
   module Search
-    # Registers vectorized full-text search SQL UDFs (`fts_match`,
-    # `fts_match_any`, `bm25_score`) onto `session`.
+    # Registers vectorized full-text search SQL UDFs onto `session`:
+    # - `fts_match(text, query)` -> `Bool` (all query terms must appear)
+    # - `fts_match_any(text, query)` -> `Bool` (any query term matches)
+    # - `fts_query(text, lucene_query)` -> `Bool` (full Lucene boolean/phrase/wildcard/fuzzy syntax)
+    # - `bm25_score(text, query)` -> `Float64` (Okapi BM25 relevance score)
     #
     # Optionally accepts global corpus-wide BM25 stats (`corpus_stats` or explicit
     # `doc_count`, `avgdl`, `df`) so `bm25_score` produces consistent rankings across
     # batches and cold storage segments.
+    #
+    # ```
+    # session = Querious::Session.new
+    # Querious::Search.register_all(session)
+    # ```
     def self.register_all(
       session : Session,
       analyzer : Analyzer = Analyzer.new,
