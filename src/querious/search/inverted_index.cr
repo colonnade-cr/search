@@ -27,16 +27,23 @@ module Querious
     class FullTextSearchTable
       include TableProvider
 
+      # Fixed Arrow schema `(doc_id: Int64, score: Float64)` emitted by full-text search scans.
       SCHEMA = Arrow::Schema.new([
         Arrow::Field.new("doc_id", Arrow::DataType.int64, nullable: false),
         Arrow::Field.new("score", Arrow::DataType.float64, nullable: false),
       ])
 
+      # Underlying `InvertedIndex` queried on scan.
       getter index : InvertedIndex
+      # Query string evaluated against `#index`.
       getter query : String
+      # Maximum number of ranked search hits to return.
       getter limit : Int32
+      # Query evaluation mode (`Standard`, `MatchAll`, `Phrase`, `Prefix`, or `Lucene`).
       getter mode : QueryMode
 
+      # Creates a SQL-queryable `TableProvider` over `index` executing `query`
+      # up to `limit` hits using `mode` (or `QueryMode::MatchAll` when `match_all` is `true`).
       def initialize(
         @index : InvertedIndex,
         @query : String,
@@ -47,14 +54,17 @@ module Querious
         @mode = (match_all && mode.standard?) ? QueryMode::MatchAll : mode
       end
 
+      # Returns `SCHEMA` (`doc_id: Int64`, `score: Float64`).
       def schema : Arrow::Schema
         SCHEMA
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Builds a physical `FullTextSearchExec` plan with optional column `projection` and row limit `fetch`.
       def scan(
         projection : Array(Int32)?,
         filters : Array(LogicalExpr),
@@ -67,15 +77,24 @@ module Querious
     # Physical `ExecutionPlan` materializing `InvertedIndex` search hits into
     # off-GC columnar `RecordBatch`es with projection and fetch limit pushdown.
     class FullTextSearchExec < ExecutionPlan
+      # Underlying `InvertedIndex` queried during execution.
       getter index : InvertedIndex
+      # Query string evaluated against `#index`.
       getter query : String
+      # Maximum number of hits requested from `#index`.
       getter limit : Int32
+      # Query mode executed against `#index`.
       getter mode : QueryMode
+      # Unprojected schema (`doc_id`, `score`).
       getter full_schema : Arrow::Schema
+      # Output Arrow schema after applying `#projection`.
       getter schema : Arrow::Schema
+      # Optional column projection indices applied to the output batch.
       getter projection : Array(Int32)?
+      # Optional pushed-down row limit capping `#limit`.
       getter fetch : Int64?
 
+      # Creates a physical scan plan for executing a full-text search against `index`.
       def initialize(
         @index : InvertedIndex,
         @query : String,
@@ -92,14 +111,17 @@ module Querious
                   end
       end
 
+      # Returns `Boundedness::Bounded`.
       def boundedness : Boundedness
         Boundedness::Bounded
       end
 
+      # Returns an empty array because `FullTextSearchExec` is a leaf scan operator.
       def children : Array(ExecutionPlan)
         [] of ExecutionPlan
       end
 
+      # Executes partition `0` and returns a `RecordBatchStream` emitting ranked search hits.
       def execute(partition : Int32, context : TaskContext) : RecordBatchStream
         if partition != 0
           raise ArgumentError.new("FullTextSearchExec partition #{partition} out of range 0...1")
@@ -117,6 +139,7 @@ module Querious
         )
       end
 
+      # Writes a human-readable `EXPLAIN` description of this full-text search scan to `io`.
       def describe(io : IO, indent : Int32 = 0) : Nil
         parts = ["FullTextSearchExec: query=#{@query.inspect} mode=#{@mode} limit=#{@limit}"]
         if proj = @projection
