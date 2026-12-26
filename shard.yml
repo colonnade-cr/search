@@ -14,7 +14,7 @@ license: MIT
 dependencies:
   fulltext:
     github: algo-cr/fulltext
-    branch: main
+    version: ~> 1.0.0
   querious-engine:
     github: querious-cr/engine
     branch: main
