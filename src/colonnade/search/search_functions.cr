@@ -1,6 +1,6 @@
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   module Search
     # Registers vectorized full-text search SQL UDFs onto `session`:
     # - `fts_match(text, query)` -> `Bool` (all query terms must appear)
@@ -13,8 +13,8 @@ module Querious
     # batches and cold storage segments.
     #
     # ```
-    # session = Querious::Session.new
-    # Querious::Search.register_all(session)
+    # session = Colonnade::Session.new
+    # Colonnade::Search.register_all(session)
     # ```
     def self.register_all(
       session : Session,

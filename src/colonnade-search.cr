@@ -1,21 +1,21 @@
 require "fulltext"
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   # Full-text search engine, inverted index, BM25 ranking (re-exported from
   # `algo-cr/fulltext`), SQL-queryable `FullTextSearchTable`, and vectorized
   # SQL FTS UDFs (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`).
   #
   # ```
-  # require "querious-search"
+  # require "colonnade-search"
   #
-  # index = Querious::Search::InvertedIndex.new
-  # index.add_document(1_i64, "Querious streaming SQL query engine in Crystal")
+  # index = Colonnade::Search::InvertedIndex.new
+  # index.add_document(1_i64, "Colonnade streaming SQL query engine in Crystal")
   # hits = index.search("streaming query", limit: 5)
   #
-  # session = Querious::Session.new
+  # session = Colonnade::Session.new
   # session.register_search_functions
-  # session.register_table("hits", Querious::Search::FullTextSearchTable.new(index, "streaming", limit: 10))
+  # session.register_table("hits", Colonnade::Search::FullTextSearchTable.new(index, "streaming", limit: 10))
   # ```
   module Search
     # Base error class for full-text search operations, delegated to `::Fulltext::Error`.
@@ -70,7 +70,7 @@ module Querious
     # Returns `true` if `text` matches the wildcard `pattern` supporting `*` and `?`.
     #
     # ```
-    # Querious::Search.wildcard_match?("quer*", "querious") # => true
+    # Colonnade::Search.wildcard_match?("quer*", "colonnade") # => true
     # ```
     def self.wildcard_match?(pattern : String, text : String) : Bool
       ::Fulltext.wildcard_match?(pattern, text)
@@ -80,7 +80,7 @@ module Querious
     # between `a` and `b`, short-circuiting above `max_dist`.
     #
     # ```
-    # Querious::Search.damerau_levenshtein("crystal", "crytsal") # => 1
+    # Colonnade::Search.damerau_levenshtein("crystal", "crytsal") # => 1
     # ```
     def self.damerau_levenshtein(a : String, b : String, max_dist : Int32 = 2) : Int32
       ::Fulltext.damerau_levenshtein(a, b, max_dist)
@@ -90,7 +90,7 @@ module Querious
     # for `query` wrapped in `pre_tag` and `post_tag`.
     #
     # ```
-    # Querious::Search.highlight("Fast streaming SQL engine", "streaming")
+    # Colonnade::Search.highlight("Fast streaming SQL engine", "streaming")
     # # => "Fast <b>streaming</b> SQL engine"
     # ```
     def self.highlight(
@@ -113,16 +113,16 @@ module Querious
   end
 end
 
-require "./querious/search/inverted_index"
-require "./querious/search/search_functions"
+require "./colonnade/search/inverted_index"
+require "./colonnade/search/search_functions"
 
-module Querious
+module Colonnade
   class Session
     # Registers the vectorized full-text search SQL UDFs
     # (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`) on this session.
     #
     # ```
-    # session = Querious::Session.new
+    # session = Colonnade::Session.new
     # session.register_search_functions
     # batches = session.collect(session.sql("SELECT fts_match('streaming sql engine', 'sql engine')"))
     # batches.each(&.release)

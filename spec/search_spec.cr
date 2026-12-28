@@ -1,10 +1,10 @@
 require "./spec_helper"
 
-include Querious
+include Colonnade
 include Arrow
-include Querious::Search
+include Colonnade::Search
 
-describe "Querious::Search::Analyzer" do
+describe "Colonnade::Search::Analyzer" do
   it "performs Unicode lowercase normalization and alphanumeric splitting" do
     analyzer = Analyzer.new(remove_stopwords: false, stem: false)
     analyzer.tokenize("Hello, WORLD! Café-ÜBER 2026_v1.").should eq([
@@ -57,7 +57,7 @@ describe "Querious::Search::Analyzer" do
   end
 end
 
-describe "Querious::Search::InvertedIndex" do
+describe "Colonnade::Search::InvertedIndex" do
   it "ranks documents accurately using Okapi BM25" do
     index = InvertedIndex.new
     index.add_document(1_i64, "Crystal streaming engine for fast analytics", fields: {"title" => "Doc 1"})
@@ -301,7 +301,7 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
       ])
       ids = Int64Array.from_values([101_i64, 102_i64, 103_i64, 104_i64], pool: pool)
       titles = Utf8ViewArray.from_values([
-        "Querious Architecture",
+        "Colonnade Architecture",
         "Raft Consensus",
         "Real-Time Streaming Guide",
         "Parquet Internals",
@@ -340,7 +340,7 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
             end
           end
 
-          titles_out.should eq(["Real-Time Streaming Guide", "Querious Architecture"])
+          titles_out.should eq(["Real-Time Streaming Guide", "Colonnade Architecture"])
           scores_out[0].should be > scores_out[1]
           scores_out[1].should be > 0.0
         ensure
@@ -516,7 +516,7 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
     tampered = Bytes.new(bytes1.size)
     bytes1.copy_to(tampered)
     tampered[bytes1.size // 2] ^= 0xFF_u8
-    expect_raises(Querious::Search::Error, /CRC32/) do
+    expect_raises(Colonnade::Search::Error, /CRC32/) do
       InvertedIndexSegment.from_bytes(tampered)
     end
   end
@@ -590,7 +590,7 @@ describe "SQL FTS UDFs and FullTextSearchTable" do
     pkt = Bytes.new(body.size + 4)
     body.copy_to(pkt)
     IO::ByteFormat::LittleEndian.encode(crc, pkt[body.size, 4])
-    expect_raises(Querious::Search::Error, /Corrupted segment/) do
+    expect_raises(Colonnade::Search::Error, /Corrupted segment/) do
       InvertedIndexSegment.from_bytes(pkt)
     end
   end

@@ -1,6 +1,6 @@
-require "querious-engine"
+require "colonnade-engine"
 
-module Querious
+module Colonnade
   module Search
     # Query mode executed by `FullTextSearchTable`.
     enum QueryMode : UInt8
@@ -16,11 +16,11 @@ module Querious
     # with analytical tables.
     #
     # ```
-    # table = Querious::Search::FullTextSearchTable.new(
+    # table = Colonnade::Search::FullTextSearchTable.new(
     #   index,
     #   "streaming query",
     #   limit: 20,
-    #   mode: Querious::Search::QueryMode::Lucene,
+    #   mode: Colonnade::Search::QueryMode::Lucene,
     # )
     # session.register_table("search_hits", table)
     # ```
