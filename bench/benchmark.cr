@@ -1,5 +1,5 @@
 require "json"
-require "../src/querious-search"
+require "../src/colonnade-search"
 
 struct BenchResult
   include JSON::Serializable
@@ -146,9 +146,9 @@ logs = Array(String).new(num_docs) do |i|
 end
 
 # --- 1. fts_index_20k_logs ---
-built_index : Querious::Search::InvertedIndex? = nil
+built_index : Colonnade::Search::InvertedIndex? = nil
 results << run_bench("fts_index_20k_logs", num_docs.to_i64, "docs/s", warmup: 2, iterations: 7) do
-  idx = Querious::Search::InvertedIndex.new
+  idx = Colonnade::Search::InvertedIndex.new
   num_docs.times do |i|
     idx.add_document(i.to_i64, logs[i])
   end
@@ -202,10 +202,10 @@ end
 results << run_bench("fts_segment_roundtrip_20k", num_docs.to_i64, "docs/s", warmup: 2, iterations: 7) do
   seg = shared_index.to_segment
   raw = seg.to_bytes
-  restored = Querious::Search::InvertedIndexSegment.from_bytes(raw)
+  restored = Colonnade::Search::InvertedIndexSegment.from_bytes(raw)
   raise "Expected #{num_docs} restored docs" unless restored.doc_count == num_docs.to_i64
   sink &+= raw.size.to_i64 + restored.term_count.to_i64
 end
 
 raise "Unexpected sink" if sink == -1_i64
-emit_report(BenchReport.new("querious-search", results), json_mode)
+emit_report(BenchReport.new("colonnade-search", results), json_mode)

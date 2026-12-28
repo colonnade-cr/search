@@ -1,4 +1,4 @@
-name: querious-search
+name: colonnade-search
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Full-Text Search, Inverted Index, BM25 ranking, and vectorized SQL FTS UDFs
-  for Querious.
+  for Colonnade.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -15,6 +15,6 @@ dependencies:
   fulltext:
     github: algo-cr/fulltext
     version: ~> 1.0.0
-  querious-engine:
-    github: querious-cr/engine
+  colonnade-engine:
+    github: colonnade-cr/engine
     branch: main
