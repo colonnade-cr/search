@@ -1,8 +1,8 @@
 require "file_utils"
-require "../src/colonnade-search"
+require "../src/queryflow-search"
 
 # ==============================================================================
-# Standalone Naive Linear-Scan & Okapi BM25 Oracle Validator for colonnade-search
+# Standalone Naive Linear-Scan & Okapi BM25 Oracle Validator for queryflow-search
 #
 # Validates:
 # 1. Tokenization & stemming edge cases (Unicode, accents/case folding,
@@ -80,14 +80,14 @@ module SearchOracleValidator
       end
     end
 
-    getter analyzer : Colonnade::Search::Analyzer
+    getter analyzer : QueryFlow::Search::Analyzer
     getter k1 : Float64
     getter b : Float64
     getter docs : Hash(Int64, DocData)
     getter stored : Hash(Int64, Hash(String, String))
 
     def initialize(
-      @analyzer : Colonnade::Search::Analyzer = Colonnade::Search::Analyzer.new,
+      @analyzer : QueryFlow::Search::Analyzer = QueryFlow::Search::Analyzer.new,
       @k1 : Float64 = 1.2,
       @b : Float64 = 0.75,
     )
@@ -342,27 +342,27 @@ module SearchOracleValidator
     end
 
     # Evaluates any parsed Query AST across all docs with exact BM25 & boosts
-    def evaluate_query(query : Colonnade::Search::Query) : Hash(Int64, Float64)
+    def evaluate_query(query : QueryFlow::Search::Query) : Hash(Int64, Float64)
       dfs = df_map
       n = doc_count
       avg = avgdl
       eval_ast(query, dfs, n, avg)
     end
 
-    def search_query(lucene_query : String, limit : Int32 = 10, default_occur : Colonnade::Search::Occur = Colonnade::Search::Occur::Should) : Array({Int64, Float64})
+    def search_query(lucene_query : String, limit : Int32 = 10, default_occur : QueryFlow::Search::Occur = QueryFlow::Search::Occur::Should) : Array({Int64, Float64})
       return [] of {Int64, Float64} if limit <= 0 || @docs.empty?
-      parsed = Colonnade::Search::QueryParser.parse(lucene_query, default_occur: default_occur)
+      parsed = QueryFlow::Search::QueryParser.parse(lucene_query, default_occur: default_occur)
       rank_scores(evaluate_query(parsed), limit)
     end
 
     private def eval_ast(
-      query : Colonnade::Search::Query,
+      query : QueryFlow::Search::Query,
       dfs : Hash(String, Int64),
       n : Int64,
       avg : Float64,
     ) : Hash(Int64, Float64)
       raw = case query
-            when Colonnade::Search::TermQuery
+            when QueryFlow::Search::TermQuery
               q_terms = @analyzer.tokenize(query.term).uniq
               res = {} of Int64 => Float64
               unless q_terms.empty?
@@ -374,12 +374,12 @@ module SearchOracleValidator
                 end
               end
               res
-            when Colonnade::Search::PhraseQuery
+            when QueryFlow::Search::PhraseQuery
               hits = search_phrase(query.phrase, limit: @docs.size + 1, slop: query.slop)
               res = {} of Int64 => Float64
               hits.each { |did, sc| res[did] = sc }
               res
-            when Colonnade::Search::PrefixQuery
+            when QueryFlow::Search::PrefixQuery
               prefs = @analyzer.normalize_prefixes(query.prefix).uniq
               res = {} of Int64 => Float64
               unless prefs.empty?
@@ -396,7 +396,7 @@ module SearchOracleValidator
                 end
               end
               res
-            when Colonnade::Search::WildcardQuery
+            when QueryFlow::Search::WildcardQuery
               pat = query.pattern.downcase
               res = {} of Int64 => Float64
               unless pat.empty?
@@ -413,7 +413,7 @@ module SearchOracleValidator
                 end
               end
               res
-            when Colonnade::Search::FuzzyQuery
+            when QueryFlow::Search::FuzzyQuery
               analyzed = @analyzer.tokenize(query.term)
               target = analyzed.first? || query.term.downcase
               raw_target = query.term.downcase
@@ -437,10 +437,10 @@ module SearchOracleValidator
                 end
               end
               res
-            when Colonnade::Search::BooleanQuery
-              musts = [] of Colonnade::Search::Query
-              shoulds = [] of Colonnade::Search::Query
-              must_nots = [] of Colonnade::Search::Query
+            when QueryFlow::Search::BooleanQuery
+              musts = [] of QueryFlow::Search::Query
+              shoulds = [] of QueryFlow::Search::Query
+              must_nots = [] of QueryFlow::Search::Query
               query.clauses.each do |c|
                 case c.occur
                 when .must?     then musts << c.query
@@ -526,9 +526,9 @@ module SearchOracleValidator
   def self.validate_tokenization_edge_cases : Nil
     puts "[1/5] Validating tokenization, stemming, Unicode, stop words, and long-token edge cases..."
 
-    no_stop_no_stem = Colonnade::Search::Analyzer.new(remove_stopwords: false, stem: false)
-    default_an = Colonnade::Search::Analyzer.new(remove_stopwords: true, stem: true)
-    custom_sw_an = Colonnade::Search::Analyzer.new(
+    no_stop_no_stem = QueryFlow::Search::Analyzer.new(remove_stopwords: false, stem: false)
+    default_an = QueryFlow::Search::Analyzer.new(remove_stopwords: true, stem: true)
+    custom_sw_an = QueryFlow::Search::Analyzer.new(
       remove_stopwords: true,
       stem: false,
       stopwords: Set{"alpha", "beta", "the"},
@@ -594,7 +594,7 @@ module SearchOracleValidator
       assert_eq(from_bytes, from_str, "String vs Bytes analyzer parity sample #{idx}")
 
       # Check InvertedIndex indexes the exact same terms/positions/doc_length
-      tmp_idx = Colonnade::Search::InvertedIndex.new(analyzer: default_an)
+      tmp_idx = QueryFlow::Search::InvertedIndex.new(analyzer: default_an)
       tmp_idx.add_document(1_i64, txt)
       assert_eq(tmp_idx.doc_length(1_i64), from_str.size, "InvertedIndex doc_length parity sample #{idx}")
       expected_pos = {} of String => Array(Int32)
@@ -666,8 +666,8 @@ module SearchOracleValidator
     total_docs = num_segments * docs_per_seg
 
     oracle = NaiveCorpusOracle.new
-    unified = Colonnade::Search::InvertedIndex.new
-    seg_indexes = Array(Colonnade::Search::InvertedIndex).new(num_segments) { Colonnade::Search::InvertedIndex.new }
+    unified = QueryFlow::Search::InvertedIndex.new
+    seg_indexes = Array(QueryFlow::Search::InvertedIndex).new(num_segments) { QueryFlow::Search::InvertedIndex.new }
     doc_to_seg = {} of Int64 => Int32
 
     # Insert 320 docs across 4 segments (non-contiguous IDs to test delta encoding & doc_id tie-breaks)
@@ -727,17 +727,17 @@ module SearchOracleValidator
     # Freeze each of the 4 segment indexes into immutable InvertedIndexSegments
     # and merge global CorpusStats across segments
     segments = seg_indexes.map(&.to_segment(include_positions: true))
-    merged_stats = Colonnade::Search::CorpusStats.merge(segments.map(&.corpus_stats))
+    merged_stats = QueryFlow::Search::CorpusStats.merge(segments.map(&.corpus_stats))
     assert_eq(merged_stats.doc_count, oracle.doc_count, "merged CorpusStats doc_count")
     assert_close(merged_stats.avgdl, oracle.avgdl, 1e-12, "merged CorpusStats avgdl")
 
     # Verify InvertedIndexSegment::Builder produces identical search results to to_segment
-    builder = Colonnade::Search::InvertedIndexSegment::Builder.new
+    builder = QueryFlow::Search::InvertedIndexSegment::Builder.new
     oracle.docs.keys.sort!.each do |did|
       builder.add_bytes(did, oracle.docs[did].text.to_slice)
     end
     merged_seg_from_builder = builder.finish
-    merged_seg_from_build = Colonnade::Search::InvertedIndexSegment.build(
+    merged_seg_from_build = QueryFlow::Search::InvertedIndexSegment.build(
       oracle.docs.map { |did, d| {did, d.text} }
     )
     assert_eq(merged_seg_from_builder.to_bytes, merged_seg_from_build.to_bytes, "Builder vs .build byte-identical segment")
@@ -804,7 +804,7 @@ module SearchOracleValidator
 
     # Verify custom BM25 parameters (k1: 1.5, b: 0.6) against oracle
     custom_oracle = NaiveCorpusOracle.new(k1: 1.5, b: 0.6)
-    custom_idx = Colonnade::Search::InvertedIndex.new(k1: 1.5, b: 0.6)
+    custom_idx = QueryFlow::Search::InvertedIndex.new(k1: 1.5, b: 0.6)
     oracle.docs.each do |did, d|
       custom_oracle.add(did, d.text)
       custom_idx.add_document(did, d.text)
@@ -904,7 +904,7 @@ module SearchOracleValidator
       assert_hits_match(got_top5, exp_top5, 1e-5, "fuzzed query[#{qi}] top-5 #{qstr.inspect}")
 
       # Verify Query#matches_text? agrees with oracle on a sampled subset of documents
-      parsed = Colonnade::Search::QueryParser.parse(qstr)
+      parsed = QueryFlow::Search::QueryParser.parse(qstr)
       checked_docs = 0
       oracle.docs.each do |did, doc|
         break if checked_docs >= 40
@@ -937,7 +937,7 @@ module SearchOracleValidator
     end
 
     # Direct sloppy phrase corner case: repeated term colliding while another term has smaller shifted pos
-    slop_idx = Colonnade::Search::InvertedIndex.new
+    slop_idx = QueryFlow::Search::InvertedIndex.new
     slop_oracle = NaiveCorpusOracle.new
     slop_idx.add_document(1_i64, "beta alpha alpha")
     slop_oracle.add(1_i64, "beta alpha alpha")
@@ -965,7 +965,7 @@ module SearchOracleValidator
   def self.validate_persistence : Nil
     puts "[4/5] Validating InvertedIndexSegment persistence round-trip (IO + disk + CRC32)..."
     rng = Random::PCG32.new(5150_u64)
-    idx = Colonnade::Search::InvertedIndex.new
+    idx = QueryFlow::Search::InvertedIndex.new
     oracle = NaiveCorpusOracle.new
     150.times do |i|
       # Include negative & large Int64 doc_ids to exercise unsigned delta-varint encoding
@@ -983,13 +983,13 @@ module SearchOracleValidator
     bytes2 = seg.to_bytes
     assert_eq(bytes1, bytes2, "deterministic segment serialization")
 
-    tmp_dir = File.join(Dir.tempdir, "colonnade_search_interop_#{Process.pid}")
+    tmp_dir = File.join(Dir.tempdir, "queryflow_search_interop_#{Process.pid}")
     Dir.mkdir_p(tmp_dir)
     begin
       # 4a. Disk file round-trip
       path = File.join(tmp_dir, "corpus.fts")
       File.open(path, "wb") { |f| seg.write_to(f) }
-      restored = File.open(path, "rb") { |f| Colonnade::Search::InvertedIndexSegment.read_from(f) }
+      restored = File.open(path, "rb") { |f| QueryFlow::Search::InvertedIndexSegment.read_from(f) }
 
       assert_eq(restored.doc_count, seg.doc_count, "restored doc_count")
       assert_eq(restored.term_count, seg.term_count, "restored term_count")
@@ -1013,20 +1013,20 @@ module SearchOracleValidator
       assert_eq(restored.search_prefix("crys", limit: 20), seg.search_prefix("crys", limit: 20), "persist prefix parity")
 
       # 4b. Custom stopwords v2 round-trip + without positions
-      custom_an = Colonnade::Search::Analyzer.new(
+      custom_an = QueryFlow::Search::Analyzer.new(
         remove_stopwords: true,
         stem: false,
         stopwords: Set{"customstop", "skipme"},
         min_token_length: 2,
       )
-      seg_custom = Colonnade::Search::InvertedIndexSegment.build([
+      seg_custom = QueryFlow::Search::InvertedIndexSegment.build([
         {10_i64, "the customstop crystal engine"},
         {20_i64, "the skipme rust engine"},
       ], analyzer: custom_an, include_positions: false)
       io = IO::Memory.new
       seg_custom.write_to(io)
       io.rewind
-      rest_custom = Colonnade::Search::InvertedIndexSegment.read_from(io)
+      rest_custom = QueryFlow::Search::InvertedIndexSegment.read_from(io)
       assert_eq(rest_custom.has_positions?, false, "no-positions flag preserved")
       assert_eq(rest_custom.analyzer.stopwords, Set{"customstop", "skipme"}, "custom stopwords preserved")
       assert_eq(rest_custom.doc_ids_for("the"), [10_i64, 20_i64], "non-stopword 'the' indexed")
@@ -1035,8 +1035,8 @@ module SearchOracleValidator
       # 4c. CRC32 corruption detection
       tampered = bytes1.dup
       tampered[tampered.size // 2] ^= 0xFF_u8
-      assert_raises(Colonnade::Search::Error, "segment CRC32 tamper detection") do
-        Colonnade::Search::InvertedIndexSegment.from_bytes(tampered)
+      assert_raises(QueryFlow::Search::Error, "segment CRC32 tamper detection") do
+        QueryFlow::Search::InvertedIndexSegment.from_bytes(tampered)
       end
     ensure
       FileUtils.rm_rf(tmp_dir)
@@ -1050,7 +1050,7 @@ module SearchOracleValidator
   def self.validate_concurrency_and_sql : Nil
     puts "[5/5] Validating concurrent fiber stress and SQL FTS UDFs / FullTextSearchTable (0 leaks)..."
     rng = Random::PCG32.new(7777_u64)
-    idx = Colonnade::Search::InvertedIndex.new
+    idx = QueryFlow::Search::InvertedIndex.new
     oracle = NaiveCorpusOracle.new
     200.times do |i|
       txt = generate_doc(rng)
@@ -1169,8 +1169,8 @@ module SearchOracleValidator
     #     and FullTextSearchTable joins with 0 leaked MemoryPool bytes
     pool = Arrow::MemoryPool.new
     begin
-      stats = oracle.docs.size > 0 ? Colonnade::Search::CorpusStats.new(oracle.doc_count, oracle.avgdl, oracle.df_map) : nil
-      session = Colonnade::Session.new(runtime_env: Colonnade::RuntimeEnv.new(memory_pool: pool))
+      stats = oracle.docs.size > 0 ? QueryFlow::Search::CorpusStats.new(oracle.doc_count, oracle.avgdl, oracle.df_map) : nil
+      session = QueryFlow::Session.new(runtime_env: QueryFlow::RuntimeEnv.new(memory_pool: pool))
       session.register_search_functions(corpus_stats: stats)
 
       schema = Arrow::Schema.new([
@@ -1236,13 +1236,13 @@ module SearchOracleValidator
         end
 
         # FullTextSearchTable (Lucene mode) JOIN against articles
-        clean_idx = Colonnade::Search::InvertedIndex.new
+        clean_idx = QueryFlow::Search::InvertedIndex.new
         oracle.docs.each { |did, d| clean_idx.add_document(did, d.text) }
-        fts_tbl = Colonnade::Search::FullTextSearchTable.new(
+        fts_tbl = QueryFlow::Search::FullTextSearchTable.new(
           clean_idx,
           "(crystal OR rust) AND streaming",
           limit: 15,
-          mode: Colonnade::Search::QueryMode::Lucene,
+          mode: QueryFlow::Search::QueryMode::Lucene,
         )
         session.register_table("fts_hits", fts_tbl)
 
@@ -1283,7 +1283,7 @@ module SearchOracleValidator
     validate_persistence
     validate_concurrency_and_sql
     elapsed = (Time.instant - t0).total_seconds.round(3)
-    puts "PASS colonnade-search interop validation (#{checks_passed} assertions in #{elapsed}s)"
+    puts "PASS queryflow-search interop validation (#{checks_passed} assertions in #{elapsed}s)"
   end
 end
 

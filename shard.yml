@@ -1,4 +1,4 @@
-name: colonnade-search
+name: queryflow-search
 version: 0.1.0
 
 authors:
@@ -6,7 +6,7 @@ authors:
 
 description: |
   Full-Text Search, Inverted Index, BM25 ranking, and vectorized SQL FTS UDFs
-  for Colonnade.
+  for QueryFlow.
 
 crystal: '>= 1.22.0'
 license: MIT
@@ -15,6 +15,6 @@ dependencies:
   fulltext:
     github: algo-cr/fulltext
     version: ~> 1.0.0
-  colonnade-engine:
-    github: colonnade-cr/engine
+  queryflow-engine:
+    github: queryflow-cr/engine
     branch: main
