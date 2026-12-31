@@ -1,6 +1,6 @@
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Search
     # Query mode executed by `FullTextSearchTable`.
     enum QueryMode : UInt8
@@ -16,11 +16,11 @@ module Colonnade
     # with analytical tables.
     #
     # ```
-    # table = Colonnade::Search::FullTextSearchTable.new(
+    # table = QueryFlow::Search::FullTextSearchTable.new(
     #   index,
     #   "streaming query",
     #   limit: 20,
-    #   mode: Colonnade::Search::QueryMode::Lucene,
+    #   mode: QueryFlow::Search::QueryMode::Lucene,
     # )
     # session.register_table("search_hits", table)
     # ```

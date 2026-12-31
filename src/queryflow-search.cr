@@ -1,21 +1,21 @@
 require "fulltext"
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   # Full-text search engine, inverted index, BM25 ranking (re-exported from
   # `algo-cr/fulltext`), SQL-queryable `FullTextSearchTable`, and vectorized
   # SQL FTS UDFs (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`).
   #
   # ```
-  # require "colonnade-search"
+  # require "queryflow-search"
   #
-  # index = Colonnade::Search::InvertedIndex.new
-  # index.add_document(1_i64, "Colonnade streaming SQL query engine in Crystal")
+  # index = QueryFlow::Search::InvertedIndex.new
+  # index.add_document(1_i64, "QueryFlow streaming SQL query engine in Crystal")
   # hits = index.search("streaming query", limit: 5)
   #
-  # session = Colonnade::Session.new
+  # session = QueryFlow::Session.new
   # session.register_search_functions
-  # session.register_table("hits", Colonnade::Search::FullTextSearchTable.new(index, "streaming", limit: 10))
+  # session.register_table("hits", QueryFlow::Search::FullTextSearchTable.new(index, "streaming", limit: 10))
   # ```
   module Search
     # Base error class for full-text search operations, delegated to `::Fulltext::Error`.
@@ -70,7 +70,7 @@ module Colonnade
     # Returns `true` if `text` matches the wildcard `pattern` supporting `*` and `?`.
     #
     # ```
-    # Colonnade::Search.wildcard_match?("quer*", "colonnade") # => true
+    # QueryFlow::Search.wildcard_match?("quer*", "queryflow") # => true
     # ```
     def self.wildcard_match?(pattern : String, text : String) : Bool
       ::Fulltext.wildcard_match?(pattern, text)
@@ -80,7 +80,7 @@ module Colonnade
     # between `a` and `b`, short-circuiting above `max_dist`.
     #
     # ```
-    # Colonnade::Search.damerau_levenshtein("crystal", "crytsal") # => 1
+    # QueryFlow::Search.damerau_levenshtein("crystal", "crytsal") # => 1
     # ```
     def self.damerau_levenshtein(a : String, b : String, max_dist : Int32 = 2) : Int32
       ::Fulltext.damerau_levenshtein(a, b, max_dist)
@@ -90,7 +90,7 @@ module Colonnade
     # for `query` wrapped in `pre_tag` and `post_tag`.
     #
     # ```
-    # Colonnade::Search.highlight("Fast streaming SQL engine", "streaming")
+    # QueryFlow::Search.highlight("Fast streaming SQL engine", "streaming")
     # # => "Fast <b>streaming</b> SQL engine"
     # ```
     def self.highlight(
@@ -113,16 +113,16 @@ module Colonnade
   end
 end
 
-require "./colonnade/search/inverted_index"
-require "./colonnade/search/search_functions"
+require "./queryflow/search/inverted_index"
+require "./queryflow/search/search_functions"
 
-module Colonnade
+module QueryFlow
   class Session
     # Registers the vectorized full-text search SQL UDFs
     # (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`) on this session.
     #
     # ```
-    # session = Colonnade::Session.new
+    # session = QueryFlow::Session.new
     # session.register_search_functions
     # batches = session.collect(session.sql("SELECT fts_match('streaming sql engine', 'sql engine')"))
     # batches.each(&.release)

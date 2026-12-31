@@ -1,6 +1,6 @@
-# colonnade-search
+# queryflow-search
 
-Pure-Crystal full-text search engine, inverted index, BM25 ranking, and vectorized SQL FTS UDFs for [Colonnade](https://github.com/colonnade-cr/colonnade)—the Crystal counterpart to Rust's `tantivy` integrated directly with Apache DataFusion-style SQL queries.
+Pure-Crystal full-text search engine, inverted index, BM25 ranking, and vectorized SQL FTS UDFs for [QueryFlow](https://github.com/queryflow-cr/queryflow)—the Crystal counterpart to Rust's `tantivy` integrated directly with Apache DataFusion-style SQL queries.
 
 ## Features
 
@@ -11,10 +11,10 @@ Pure-Crystal full-text search engine, inverted index, BM25 ranking, and vectoriz
 
 ## Architecture / Built On
 
-`colonnade-search` wraps the standalone [`algo-cr/fulltext`](https://github.com/algo-cr/fulltext) shard. All indexing, analysis, query AST, segment, trigram, and highlighting types are re-exported as `::Fulltext::*` aliases under `Colonnade::Search`, while `colonnade-search` adds the Colonnade SQL adapters:
+`queryflow-search` wraps the standalone [`algo-cr/fulltext`](https://github.com/algo-cr/fulltext) shard. All indexing, analysis, query AST, segment, trigram, and highlighting types are re-exported as `::Fulltext::*` aliases under `QueryFlow::Search`, while `queryflow-search` adds the QueryFlow SQL adapters:
 
-- `Colonnade::Search::FullTextSearchTable` & `Colonnade::Search::FullTextSearchExec` — SQL-queryable `TableProvider` yielding Arrow `(doc_id: Int64, score: Float64)` batches with projection and limit pushdown
-- `Colonnade::Search.register_all` & `Colonnade::Session#register_search_functions` — vectorized SQL UDFs (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`) with optional global `CorpusStats`
+- `QueryFlow::Search::FullTextSearchTable` & `QueryFlow::Search::FullTextSearchExec` — SQL-queryable `TableProvider` yielding Arrow `(doc_id: Int64, score: Float64)` batches with projection and limit pushdown
+- `QueryFlow::Search.register_all` & `QueryFlow::Session#register_search_functions` — vectorized SQL UDFs (`fts_match`, `fts_match_any`, `fts_query`, `bm25_score`) with optional global `CorpusStats`
 
 ## Installation
 
@@ -22,30 +22,30 @@ Add this to your application's `shard.yml`:
 
 ```yaml
 dependencies:
-  colonnade-search:
-    github: colonnade-cr/search
+  queryflow-search:
+    github: queryflow-cr/search
     branch: main
 ```
 
-No external native libraries beyond `colonnade-engine` prerequisites are required.
+No external native libraries beyond `queryflow-engine` prerequisites are required.
 
 ## Quick Example
 
 ```crystal
-require "colonnade-search"
+require "queryflow-search"
 
-index = Colonnade::Search::InvertedIndex.new
-index.add_document(1_i64, "Colonnade streaming SQL query engine in Crystal")
+index = QueryFlow::Search::InvertedIndex.new
+index.add_document(1_i64, "QueryFlow streaming SQL query engine in Crystal")
 index.add_document(2_i64, "Apache Parquet columnar storage format")
 
 hits = index.search("streaming query engine", limit: 5)
 puts hits # => [{1_i64, ...}]
 
-session = Colonnade::Session.new
+session = QueryFlow::Session.new
 session.register_search_functions
 session.register_table(
   "search_hits",
-  Colonnade::Search::FullTextSearchTable.new(index, "streaming query", limit: 10)
+  QueryFlow::Search::FullTextSearchTable.new(index, "streaming query", limit: 10)
 )
 
 batches = session.collect(session.sql("SELECT doc_id, score FROM search_hits ORDER BY score DESC"))

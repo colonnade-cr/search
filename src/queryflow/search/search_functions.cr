@@ -1,6 +1,6 @@
-require "colonnade-engine"
+require "queryflow-engine"
 
-module Colonnade
+module QueryFlow
   module Search
     # Registers vectorized full-text search SQL UDFs onto `session`:
     # - `fts_match(text, query)` -> `Bool` (all query terms must appear)
@@ -13,8 +13,8 @@ module Colonnade
     # batches and cold storage segments.
     #
     # ```
-    # session = Colonnade::Session.new
-    # Colonnade::Search.register_all(session)
+    # session = QueryFlow::Session.new
+    # QueryFlow::Search.register_all(session)
     # ```
     def self.register_all(
       session : Session,
