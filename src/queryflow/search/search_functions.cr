@@ -41,6 +41,7 @@ module QueryFlow
       )
     end
 
+    # Reads a nullable UTF-8 string from `arr` at `row`, unwrapping `Arrow::ConstantArray` if needed.
     private def self.read_string(arr : Arrow::ColumnArray, row : Int32) : String?
       if arr.is_a?(Arrow::ConstantArray)
         return read_string(arr.value, 0)
@@ -54,6 +55,7 @@ module QueryFlow
       end
     end
 
+    # Registers `fts_match` (all terms) or `fts_match_any` (any term) as a boolean SQL UDF on `session`.
     private def self.register_fts_match(
       session : Session,
       analyzer : Analyzer,
@@ -141,6 +143,7 @@ module QueryFlow
       end
     end
 
+    # Registers `fts_query(text, lucene_query)` as a boolean SQL UDF supporting Lucene query syntax on `session`.
     private def self.register_fts_query(
       session : Session,
       analyzer : Analyzer,
@@ -220,6 +223,7 @@ module QueryFlow
       end
     end
 
+    # Registers `bm25_score(text, query)` as a `Float64` SQL UDF computing Okapi BM25 scores on `session`.
     private def self.register_bm25_score(
       session : Session,
       analyzer : Analyzer,
