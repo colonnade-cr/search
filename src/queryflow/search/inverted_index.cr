@@ -4,10 +4,15 @@ module QueryFlow
   module Search
     # Query mode executed by `FullTextSearchTable`.
     enum QueryMode : UInt8
+      # Disjunctive multi-term BM25 search (`OR` semantics across query terms).
       Standard
+      # Conjunctive multi-term BM25 search (`AND` semantics requiring all query terms).
       MatchAll
+      # Exact phrase search requiring terms to appear consecutively in order.
       Phrase
+      # Term-prefix search matching indexed tokens beginning with the query prefix.
       Prefix
+      # Full Lucene query syntax supporting boolean operators, phrases, wildcards, and fuzzy terms.
       Lucene
     end
 
@@ -151,7 +156,10 @@ module QueryFlow
         write_line(io, indent, parts.join(' '))
       end
 
+      # Single-partition `RecordBatchStream` that evaluates an `InvertedIndex` query
+      # on first pull and emits one `Arrow::RecordBatch`, `Watermark::MAX`, and `EndOfStream`.
       private class FullTextSearchStream < RecordBatchStream
+        # Output Arrow schema of the projected search result batch.
         getter schema : Arrow::Schema
 
         @index : InvertedIndex
@@ -164,6 +172,8 @@ module QueryFlow
         @cancellation : CancellationToken
         @state : Int32 = 0 # 0 = emit batch, 1 = emit watermark, 2 = done
 
+        # Creates a `FullTextSearchStream` configured with the index, query parameters,
+        # optional projection/fetch pushdown, memory pool, and cancellation token.
         def initialize(
           @index,
           @query,
@@ -177,6 +187,8 @@ module QueryFlow
         )
         end
 
+        # Advances the stream state machine, yielding the search hits batch, then
+        # `Watermark::MAX`, and finally `EndOfStream`.
         def next_message : StreamMessage
           return EndOfStream.new if @state >= 2 || @cancellation.cancelled?
 
@@ -202,10 +214,12 @@ module QueryFlow
           EndOfStream.new
         end
 
+        # Marks this stream as exhausted so subsequent `#next_message` calls return `EndOfStream`.
         def close : Nil
           @state = 2
         end
 
+        # Executes `@query` against `@index` using `@mode` capped at `effective_limit` hits.
         private def run_query(effective_limit : Int32) : Array({Int64, Float64})
           return [] of {Int64, Float64} if effective_limit <= 0
           case @mode
@@ -224,6 +238,8 @@ module QueryFlow
           end
         end
 
+        # Materializes `(doc_id, score)` search hits into an off-GC `Arrow::RecordBatch`
+        # respecting `@projection`.
         private def build_batch(hits : Array({Int64, Float64})) : Arrow::RecordBatch
           indices = @projection || [0, 1]
           cols = Array(Arrow::ColumnArray).new(indices.size)
